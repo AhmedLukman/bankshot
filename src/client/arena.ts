@@ -1,6 +1,7 @@
 import { COLORS, HEIGHT, SHOT_RADIUS, WIDTH } from '../shared/protocol.js'
 import type { Frame, Member, Pickup, Room, Shot, Tank, Theme, Vec, Wall } from '../shared/protocol.js'
 import { labelDirection, pointerOffset, shotColors, shotKind, type ShotKind } from './markers.js'
+import { visibleShot } from './prediction.js'
 
 type Context = CanvasRenderingContext2D
 type Paint = string | CanvasGradient
@@ -563,7 +564,8 @@ function drawShot(c: Context, shot: Shot, kind: ShotKind) {
 }
 
 type Effect = Vec & {
-  kind: 'smoke' | 'blast' | 'impact' | 'ring' | 'track'
+  kind: 'smoke' | 'blast' | 'impact' | 'contact' | 'ring' | 'track'
+  target?: string
   start: number
   life: number
   color: string
@@ -661,16 +663,30 @@ function animate(scene: Scene, frame: Frame, members: Map<string, Member>, time:
     scene.treads.set(t.id, stride)
   }
 
-  // Position is interpolated, but births and velocity changes only occur on new ticks.
-  if (last.tick !== frame.tick) {
-    let j = 0
-    for (const shot of frame.shots) {
-      while (j < last.shots.length && last.shots[j].id < shot.id) j++
-      const prev = last.shots[j]
-      if (prev?.id !== shot.id) scene.recoil.set(shot.owner, time)
-      else if (Math.abs(prev.vx - shot.vx) + Math.abs(prev.vy - shot.vy) > 2) {
-        add('impact', shot, 150, '#fff2a5', Math.atan2(shot.vy, shot.vx))
-      }
+  // Local contacts and bounces can begin between snapshots. The same pellet
+  // can change ID when acknowledged, so deduplicate sparks by target.
+  let j = 0
+  for (const raw of frame.shots) {
+    const shot = visibleShot(raw)
+    while (j < last.shots.length && last.shots[j].id < shot.id) j++
+    const prev = last.shots[j]?.id === shot.id ? visibleShot(last.shots[j]) : undefined
+    if (shot.contact) {
+      if (last.shots.some((s) => visibleShot(s).contact === shot.contact)) continue
+      if (scene.effects.some((e) => e.kind === 'contact' && e.target === shot.contact)) continue
+      scene.effects.push({
+        kind: 'contact',
+        target: shot.contact,
+        x: shot.x,
+        y: shot.y,
+        start: time,
+        life: scene.reducedMotion ? 100 : 245,
+        color: '#ffda28',
+        angle: Math.atan2(-shot.vy, -shot.vx),
+      })
+    } else if (!prev) {
+      scene.recoil.set(shot.owner, time)
+    } else if (Math.abs(prev.vx - shot.vx) + Math.abs(prev.vy - shot.vy) > 2) {
+      add('impact', shot, 150, '#fff2a5', Math.atan2(shot.vy, shot.vx))
     }
   }
   scene.last = frame
@@ -712,6 +728,17 @@ function drawEffect(c: Context, e: Effect, time: number) {
     }
   } else if (e.kind === 'ring') {
     dot(c, 0, 0, 15 + p * 22, '#ffffff16', e.color, 3.5)
+  } else if (e.kind === 'contact') {
+    // A small glint, distinct from the server-confirmed explosion and shield ring.
+    star(c, 0, 0, 12 * (1 - p), '#fffce3', 6, 0.4, e.color)
+    if (e.life > 100) {
+      c.rotate(-1.1)
+      for (let i = 0; i < 5; i++) {
+        const x = 5 + (14 + (i % 2) * 8) * Math.sqrt(p)
+        box(c, x, -1.25, 6 - 4 * p, 2.5, 1, i % 2 ? e.color : '#fffce3')
+        c.rotate(0.55)
+      }
+    }
   } else {
     star(c, 0, 0, 12 * (1 - p), e.color, 6, 0.35)
     for (let i = -1; i < 2; i++) dot(c, 5 + 10 * p, i * (6 + 12 * p), 1.7, '#fff')
@@ -798,7 +825,9 @@ export function drawArena(
 
   // Even when a tank is obscured by effects or a nameplate, every projectile stays visible.
   const myTeam = members.get(myId)?.team
-  for (const s of frame.shots)
-    drawShot(c, s, shotKind(room.mode, s.owner, myId, members.get(s.owner)?.team, myTeam))
+  for (const raw of frame.shots) {
+    const s = visibleShot(raw)
+    if (!s.contact) drawShot(c, s, shotKind(room.mode, s.owner, myId, members.get(s.owner)?.team, myTeam))
+  }
   c.restore()
 }

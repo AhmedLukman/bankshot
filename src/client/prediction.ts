@@ -22,8 +22,23 @@ import {
 const interval = 1000 / HZ
 const maxLead = 24 // Limit work and speculative motion during a network stall.
 type Command = { input: Input; at: number }
-type Shell = Shot & { armed: boolean; born: number; stopped: boolean }
-type Sample = { frame: Frame; tank: Tank; start: number; received: number }
+type Flight = Shot & { contact?: string }
+type Shell = Flight & { armed: boolean; born: number; sampleAt: number; display?: Flight }
+type Sample = { frame: Frame; tank: Tank; start: number; received: number; lag: number }
+
+// Keep the simulator on the input timeline. The renderer samples the same path
+// slightly earlier so the shot and the remote tanks converge on the same clock.
+export function visibleShot(shot: Shot & { display?: Flight }): Flight {
+  return shot.display ?? shot
+}
+
+function shell(shot: Shot, born: number, elapsed: number, lag: number): Shell {
+  // Show the muzzle immediately. Recover up to one fifth of the elapsed flight
+  // time, retaining a small lead between packets. Never change velocity or
+  // reconstruct a bounce by drawing a straight line across a wall.
+  const offset = Math.min(Math.max(0, lag - 1.5), Math.max(0, elapsed - born) * 0.2)
+  return { ...shot, armed: born <= 0, born, sampleAt: Math.max(0, elapsed - offset) }
+}
 
 // A server snapshot describes our inputs roughly one round trip ago. Re-run just
 // this player's unconfirmed controls from that snapshot, never the game rules
@@ -34,6 +49,7 @@ export class Prediction {
   private held = idle()
   private sequence = 0
   private base?: Sample
+  private readonly launches = new Map<number, number>()
   private readonly allies = new Set<string>()
   private correction = { x: 0, y: 0, angle: 0 }
   private fired = -Infinity
@@ -45,6 +61,7 @@ export class Prediction {
     this.pending.length = 0
     this.held = idle()
     this.base = undefined
+    this.launches.clear()
     this.fired = this.fireTime = -Infinity
     this.correction = { x: 0, y: 0, angle: 0 }
   }
@@ -92,7 +109,24 @@ export class Prediction {
         for (const p of room.players) if (p.team === team && p.id !== id) this.allies.add(p.id)
       }
     }
-    this.base = { frame, tank, start, received: time }
+    // A newly confirmed volley has the same launch tick as its reload timer.
+    // Carry that age across packets; speculative shot IDs are only draw-order
+    // placeholders and can change when other shots disappear.
+    if (!continuous) this.launches.clear()
+    for (const key of this.launches.keys()) {
+      if (!frame.shots.some((s) => s.id === key)) this.launches.delete(key)
+    }
+    const launched = frame.tick + (frame.reload ?? 0) - PLAYER_RELOAD
+    for (const s of frame.shots) {
+      if (s.owner !== id || this.launches.has(s.id)) continue
+      // On reconnect the same snapshot may contain multiple older volleys.
+      // With no observed launch, keep those shots close to server time.
+      const fresh = continuous && frame.reload && launched > last.frame.tick
+      this.launches.set(s.id, fresh ? launched : -Infinity)
+    }
+    const rtt = (time - target) / interval
+    const lag = continuous ? last.lag + Math.max(-0.15, Math.min(0.15, rtt - last.lag)) : rtt
+    this.base = { frame, tank, start, received: time, lag }
     const error = this.correction
     error.x = error.y = error.angle = 0
     if (before) {
@@ -138,6 +172,14 @@ export class Prediction {
     const { frame, start } = base
     const tank = { ...base.tank }
     const elapsed = Math.max(0, Math.min(maxLead, (time - start) / interval))
+    if (shells) {
+      for (const s of frame.shots) {
+        if (s.owner !== tank.id) continue
+        const shot = shell(s, (this.launches.get(s.id) ?? -Infinity) - frame.tick, elapsed, base.lag)
+        if (shot.sampleAt <= 1e-8) shot.display = s
+        shells.push(shot)
+      }
+    }
     let command = this.held,
       cursor = 0,
       ready = frame.reload ?? 0
@@ -148,7 +190,10 @@ export class Prediction {
         const self = original.id === tank.id
         const other = self ? tank : original
         if (!other.alive || (self ? !shot.armed : this.allies.has(other.id))) continue
-        if ((shot.x - other.x) ** 2 + (shot.y - other.y) ** 2 <= (RADIUS + SHOT_RADIUS) ** 2) return true
+        if ((shot.x - other.x) ** 2 + (shot.y - other.y) ** 2 <= (RADIUS + SHOT_RADIUS) ** 2) {
+          shot.contact = other.id
+          return true
+        }
       }
       return false
     }
@@ -178,25 +223,34 @@ export class Prediction {
           for (const delta of volley(tank)) {
             const a = tank.angle + delta
             // Speculative IDs sort after all server IDs and never go on the wire.
-            shells.push({
+            const pellet = {
               id: 65536 + shells.length,
               owner: tank.id,
               x: tank.x,
               y: tank.y,
               vx: Math.cos(a) * SHELL,
               vy: Math.sin(a) * SHELL,
-              armed: false,
-              born: i,
-              stopped: false,
-            })
+            }
+            shells.push(shell(pellet, i, elapsed, base.lag))
             tank.ammo--
           }
         }
         for (const s of shells) {
-          if (s.stopped) continue
+          if (s.contact) continue
           const sx = s.x,
             sy = s.y
-          s.stopped = !projectileStep(s, this.walls, s.born === i, impact)
+          projectileStep(s, this.walls, s.born === i, impact)
+          if (!s.display && s.sampleAt < elapsed && i + 1e-8 >= s.sampleAt && !s.contact && s.born !== i) {
+            const fraction = Math.min(1, s.sampleAt - (i - 1))
+            s.display = {
+              id: s.id,
+              owner: s.owner,
+              vx: s.vx,
+              vy: s.vy,
+              x: sx + (s.x - sx) * fraction,
+              y: sy + (s.y - sy) * fraction,
+            }
+          }
           if (i > elapsed && s.born !== i) {
             s.x += (sx - s.x) * (i - elapsed)
             s.y += (sy - s.y) * (i - elapsed)
@@ -222,9 +276,6 @@ export class Prediction {
     if (!base?.tank.alive || base.frame.tick !== interpolated.tick) return interpolated
     const id = base.tank.id
     const shells: Shell[] = []
-    for (const s of base.frame.shots) {
-      if (s.owner === id) shells.push({ ...s, armed: true, born: 0, stopped: false })
-    }
     const tank = this.replay(base, time, shells)
     const tanks = interpolated.tanks.slice()
     const index = tanks.findIndex((t) => t.id === id)

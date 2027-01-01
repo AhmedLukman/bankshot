@@ -357,12 +357,14 @@ class Match {
         state.respawn && state.mode !== 'beast'
           ? this.deathmatchScore(kills, sim.currentTick)
           : this.roundScore(sim)
+      // A score update can make the transport busy on this same tick. Queue
+      // the knockout with it, even between the usual 30 Hz movement updates.
+      if (ended || kills.length) this.broadcast(sim.frame(), true)
+      else if (sim.currentTick % 2 === 0) this.broadcast(sim.frame())
       if (ended) {
-        this.broadcast(sim.frame(), true)
         this.publish()
         return
       }
-      if (sim.currentTick % 2 === 0) this.broadcast(sim.frame())
     }
   }
 

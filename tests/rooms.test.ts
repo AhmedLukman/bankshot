@@ -403,6 +403,36 @@ test('refresh replaces an old socket, resumes a running match, and an expired ho
   assert.equal((await b.send('bot')).ok, true)
 })
 
+test('ongoing matches deliver the knockout tick immediately and keep later snapshots decodable', async (t) => {
+  const [host, peer] = await createClients(t, 2, { predicting: 1 })
+  const seat = session(await host.send('create', tank))
+  await peer.send('join', seat.code, tank)
+  await host.send('respawn', true)
+  const seen = [host, peer].map(({ socket }) => {
+    const ticks: number[] = []
+    socket.on('frame', (f) => ticks.push(f.tick))
+    return ticks
+  })
+  const { step } = Simulation.prototype
+  t.mock.method(
+    Simulation.prototype,
+    'step',
+    function (this: Simulation, inputs: Parameters<typeof step>[0]) {
+      step.call(this, inputs)
+      return this.currentTick === 3 || this.currentTick === 6 ? [seat.id] : []
+    },
+  )
+  assert.ok((await host.send('start')).ok)
+  await t.waitFor(() => assert.ok(peer.frame?.tick >= 12 && host.frame?.tick >= 12))
+  for (const ticks of seen) {
+    assert.ok(ticks.includes(3), String(ticks))
+    assert.ok(ticks.includes(6), String(ticks))
+  }
+  assert.equal(host.frame.ack, 0)
+  assert.equal(peer.room.players[0].score, 2)
+  assert.equal(host.room.phase, 'playing')
+})
+
 for (const mode of ['teams', 'ffa'] as const) {
   test(mode + ' credits both knockouts when the last exchange reaches the target', async (t) => {
     const [a, b] = await createClients(t, 2)

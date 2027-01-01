@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Prediction } from '../src/client/prediction.js'
+import { Prediction, visibleShot } from '../src/client/prediction.js'
 import { idle, RADIUS, type Frame, type Room, type Tank } from '../src/shared/protocol.js'
 import { HZ, Simulation } from '../src/shared/simulation.js'
 
@@ -69,7 +69,8 @@ test('250 ms of pending input stays in step with real physics through receipts, 
     [34, { ...idle(), down: true }],
     [41, idle()],
   ])
-  let sawBounce = false
+  let sawBounce = false,
+    sawVisibleBounce = false
   for (let step = 0; step < 58; step++) {
     const next = events.get(step)
     if (next) keys = p.command(next, (step - 0.5) * dt)
@@ -86,7 +87,7 @@ test('250 ms of pending input stays in step with real physics through receipts, 
     near(draw.tanks[0].y, actual.tanks[0].y)
     near(draw.tanks[0].angle, actual.tanks[0].angle)
     if (!actual.tanks[0].alive) {
-      // The returning shell is frozen at contact until the real hit arrives.
+      // Even a predicted self-hit must wait for the real knockout.
       assert.ok(draw.tanks[0].alive)
       assert.equal(draw.shots.length, 1)
       p.receive(actual, 'p', match, (step + lag) * dt, lag * dt)
@@ -97,12 +98,133 @@ test('250 ms of pending input stays in step with real physics through receipts, 
     if (actual.shots.length) {
       near(draw.shots[0].x, actual.shots[0].x)
       near(draw.shots[0].vx, actual.shots[0].vx)
+      const shown = visibleShot(draw.shots[0])
+      assert.ok(shown.x <= 335, 'the preview must stay on this side of the wall')
+      sawVisibleBounce ||= shown.vx < 0
       sawBounce ||= actual.shots[0].vx < 0
     }
   }
   assert.ok(sawBounce)
+  assert.ok(sawVisibleBounce)
   assert.equal(sounds, 1)
 })
+
+test('close spread impacts only hide pellets that touch an opponent, and a dodge restores them', () => {
+  const p = new Prediction()
+  const match = {
+    ...room,
+    mode: 'teams',
+    players: [
+      { id: 'p', team: 0 },
+      { id: 'ally', team: 0 },
+      { id: 'target', team: 1 },
+    ],
+  } as Room
+  const first = snapshot({
+    tanks: [tank({ power: 'spread' }), tank({ id: 'ally', x: 244 }), tank({ id: 'target', x: 289 })],
+  })
+  p.receive(first, 'p', match, ping, ping)
+  p.command({ ...idle(), fire: true }, ping + 1)
+  p.command(idle(), ping + 3)
+  const draw = p.draw(first, ping + 145)
+  assert.deepEqual(
+    draw.shots.map((s) => visibleShot(s).contact),
+    ['target', undefined, undefined],
+  )
+  assert.equal(draw.tanks[0].ammo, 2)
+  const moved = structuredClone(first)
+  moved.tick = 8
+  moved.tanks[2].y += 80
+  p.receive(moved, 'p', match, ping + 150, ping)
+  const corrected = p.draw(moved, ping + 151)
+  assert.equal(corrected.shots.length, 3)
+  assert.ok(corrected.shots.every((s) => !visibleShot(s).contact))
+  assert.ok(corrected.tanks.every((t) => t.alive))
+})
+
+test('local latency keeps normal shell timing and remote bullets are never retimed', () => {
+  const p = new Prediction()
+  const remote = { id: 12, owner: 'b', x: 450, y: 100, vx: -330, vy: 0 }
+  const f = snapshot({ shots: [remote] })
+  p.receive(f, 'p', room, 3, 3)
+  p.command({ ...idle(), fire: true }, 4)
+  const draw = p.draw(f, 8 * dt)
+  assert.equal(visibleShot(draw.shots[0]), remote)
+  near(visibleShot(draw.shots[1]).x, 200 + 23 + 8 * 5.5)
+})
+
+for (const outcome of ['hit', 'shield', 'dodge'] as const) {
+  test('delayed shell presentation follows the server through a ' + outcome, () => {
+    const s = new Simulation(
+      [
+        { id: 'p', bot: false },
+        { id: 'target', bot: false },
+      ],
+      37,
+      true,
+    )
+    Object.assign(s.currentTanks[0], tank())
+    Object.assign(s.currentTanks[1], { x: 450, y: 200, angle: Math.PI / 2 })
+    if (outcome === 'shield') {
+      s.currentTanks[1].power = 'shield'
+      s['drivers'][1].powerEnd = 180
+    }
+    s.walls.splice(4)
+    s['pickups'] = []
+    const match = { ...room, walls: s.walls }
+    const p = new Prediction()
+    const history: Frame[] = []
+    let current = snapshot(),
+      keys = { ...idle(), seq: 0 }
+    let firstContact = 0,
+      resumed = false,
+      previousX = 0
+    for (let tick = 0; tick <= 75; tick++) {
+      if (tick === 16 || tick === 18) keys = p.command({ ...idle(), fire: tick === 16 }, (tick - 0.5) * dt)
+      if (tick)
+        s.step(
+          new Map([
+            ['p', keys],
+            ['target', { ...idle(), up: outcome === 'dodge' && tick >= 42 }],
+          ]),
+        )
+      history.push({ ...s.frame(), ack: keys.seq, reload: s.remainingReload('p') })
+      if (tick < 15) continue
+      if ((tick - 15) % 2 === 0) {
+        current = history[tick - 15]
+        p.receive(current, 'p', match, tick * dt, ping)
+      }
+      const frame = p.draw(current, tick * dt)
+      assert.deepEqual(frame.tanks[1], current.tanks[1])
+      if (tick === 16) near(visibleShot(frame.shots[0]).x, 228.5)
+      if (tick >= 16 && tick < 69) {
+        assert.equal(frame.shots.length, 1)
+        assert.equal(frame.tanks[0].ammo, 4)
+      }
+      if (!frame.shots.length) continue
+      const sample = visibleShot(frame.shots[0])
+      if (sample.contact) {
+        assert.equal(sample.contact, 'target')
+        firstContact ||= tick
+      } else {
+        if (firstContact) resumed = true
+        // No stall or backwards jump at the speculative/confirmed ID handoff.
+        assert.ok(sample.x > previousX)
+        previousX = sample.x
+      }
+    }
+    assert.equal(current.tanks[1].alive, outcome !== 'hit')
+    assert.equal(current.tanks[1].power, null)
+    if (outcome === 'dodge') {
+      assert.ok(!firstContact || resumed)
+      assert.ok(current.shots[0].x > 450)
+    } else {
+      // The server's hit arrives at step 69. Keep the visible gap below 150 ms.
+      assert.ok(firstContact > 60 && firstContact < 69)
+      assert.equal(current.shots.length, 0)
+    }
+  })
+}
 
 test('a fast tap survives release, spread fires once, and existing ammo and reload limits hold', () => {
   for (const [ammo, reload, count] of [
