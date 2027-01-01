@@ -314,6 +314,18 @@ test('reconciliation smooths disagreement but never invents a kill or slides acr
   assert.equal(p.draw(spawn, 133 * dt), spawn)
 })
 
+test('a late packet can use already simulated shell flight without exceeding the stall cap', () => {
+  const p = new Prediction()
+  const f = snapshot({ tick: 100, shots: [{ id: 88, owner: 'p', x: 400, y: 200, vx: 330, vy: 0 }] })
+  p.receive(f, 'p', room, 350, 350)
+  const x = (at: number) => visibleShot(p.draw(f, at).shots[0]).x
+  // 50 ms after this packet, tank prediction has reached its 400 ms limit.
+  // The display still has unused shell positions along the simulated path.
+  near(x(500) - x(400), 33)
+  near(x(1000), 400 + 24 * 5.5)
+  near(x(90000), x(1000))
+})
+
 test('old servers, countdown and stale snapshots do not drive an unbounded simulation', () => {
   const p = new Prediction()
   const frame = snapshot()

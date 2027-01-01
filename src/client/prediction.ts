@@ -171,11 +171,14 @@ export class Prediction {
   private replay(base: Sample, time: number, shells?: Shell[]) {
     const { frame, start } = base
     const tank = { ...base.tank }
-    const elapsed = Math.max(0, Math.min(maxLead, (time - start) / interval))
+    // Apply the prediction cap to physics only. If a packet is late, the
+    // delayed display can keep advancing through the path already simulated.
+    const clock = Math.max(0, (time - start) / interval)
+    const elapsed = Math.min(maxLead, clock)
     if (shells) {
       for (const s of frame.shots) {
         if (s.owner !== tank.id) continue
-        const shot = shell(s, (this.launches.get(s.id) ?? -Infinity) - frame.tick, elapsed, base.lag)
+        const shot = shell(s, (this.launches.get(s.id) ?? -Infinity) - frame.tick, clock, base.lag)
         if (shot.sampleAt <= 1e-8) shot.display = s
         shells.push(shot)
       }
@@ -231,7 +234,7 @@ export class Prediction {
               vx: Math.cos(a) * SHELL,
               vy: Math.sin(a) * SHELL,
             }
-            shells.push(shell(pellet, i, elapsed, base.lag))
+            shells.push(shell(pellet, i, clock, base.lag))
             tank.ammo--
           }
         }
