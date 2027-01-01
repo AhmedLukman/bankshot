@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Prediction, visibleShot } from '../src/client/prediction.js'
 import { idle, RADIUS, type Frame, type Room, type Tank } from '../src/shared/protocol.js'
-import { HZ, Simulation } from '../src/shared/simulation.js'
+import { HZ, PLAYER_RELOAD, SHELL_LIFETIME, Simulation } from '../src/shared/simulation.js'
 
 const dt = 1000 / HZ
 const ping = 250
@@ -246,6 +246,129 @@ test('a fast tap survives release, spread fires once, and existing ammo and relo
   }
 })
 
+test('countdown heartbeats keep held controls on the first tick and discard completed taps', () => {
+  const s = new Simulation([{ id: 'p', bot: false }], 37, true)
+  Object.assign(s.currentTanks[0], tank())
+  s.walls.splice(4)
+  s['pickups'] = []
+  const match = { ...room, walls: s.walls }
+  let cues = 0
+  const p = new Prediction(() => cues++)
+  const held = { ...idle(), fire: true, up: true }
+  const keys = p.command(held, -241, true)
+  p.command(held, -1, true)
+  const latest = p.command(held, 239, true)
+  const first = snapshot()
+  p.receive(first, 'p', match, ping, ping)
+  const before = p.draw(first, ping)
+  const inputs = new Map([['p', keys]])
+  s.step(inputs)
+  s.step(inputs)
+  const second = { ...s.frame(), ack: keys.seq, reload: s.remainingReload('p') }
+  for (let i = 3; i <= 15; i++) s.step(inputs)
+  near(before.tanks[0].x, s.currentTanks[0].x)
+  near(before.shots[0].x, s.frame().shots[0].x)
+  p.receive(second, 'p', match, ping + 2 * dt, ping)
+  const after = p.draw(second, ping + 2 * dt)
+  near(visibleShot(after.shots[0]).x - visibleShot(before.shots[0]).x, 2 * 5.5 * 0.8)
+  assert.equal(cues, 1)
+  const repeat = p.draw(second, ping + 3 * dt)
+  assert.equal(repeat.shots.length, 2)
+  assert.equal(cues, 2)
+  assert.notEqual(latest.seq, keys.seq)
+
+  p.reset()
+  p.command(held, -100, true)
+  p.command(idle(), -1, true)
+  p.receive(first, 'p', match, ping, ping)
+  const released = p.draw(first, ping)
+  assert.equal(released.shots.length, 0)
+  assert.equal(released.tanks[0].x, 200)
+  assert.equal(cues, 2)
+})
+
+test('a steering release just before GO keeps the opening shot aligned with the server', () => {
+  const sim = new Simulation([{ id: 'p', bot: false }], 37, true)
+  Object.assign(sim.currentTanks[0], tank())
+  sim.walls.splice(4)
+  sim['pickups'] = []
+  const p = new Prediction()
+  const turn = p.command({ ...idle(), right: true }, -100, true)
+  const stop = p.command(idle(), ping - 40, true)
+  const start = snapshot()
+  p.receive(start, 'p', { ...room, walls: sim.walls }, ping, ping)
+  const fire = p.command({ ...idle(), fire: true }, ping + 1)
+  const draw = p.draw(start, 16 * dt)
+  for (let tick = 1; tick <= 16; tick++) {
+    const keys = tick === 16 ? fire : tick * dt < ping - 40 ? turn : stop
+    sim.step(new Map([['p', keys]]))
+  }
+  const server = sim.frame()
+  assert.ok(server.tanks[0].angle > 0)
+  near(draw.tanks[0].angle, server.tanks[0].angle)
+  near(draw.shots[0].vx, server.shots[0].vx)
+  near(draw.shots[0].vy, server.shots[0].vy)
+})
+
+test('a countdown roster refresh preserves held drive and fire until GO', () => {
+  const p = new Prediction()
+  const countdown = { ...room, phase: 'countdown' } as Room
+  const roster = snapshot({ tanks: [tank(), tank({ id: 'leaving', x: 600 })] })
+  const updated = snapshot()
+  p.receive(roster, 'p', countdown, 0, ping)
+  p.command({ ...idle(), up: true, fire: true }, 10, true)
+  p.receive(updated, 'p', countdown, 100, ping)
+  assert.equal(p.draw(updated, 150), updated)
+  p.receive(updated, 'p', room, 300, ping)
+  const live = p.draw(updated, 300)
+  assert.ok(live.tanks[0].x > 200)
+  assert.equal(live.shots.length, 1)
+  p.reset()
+  p.receive(updated, 'p', room, 600, ping)
+  assert.equal(p.draw(updated, 600).shots.length, 0)
+})
+
+test('a slightly early confirmation before the first draw still cues the local shot once', () => {
+  const cues: number[] = []
+  const p = new Prediction(() => cues.push(p.fireTime))
+  p.receive(snapshot(), 'p', room, 1, 1)
+  const tap = p.command({ ...idle(), fire: true }, 31)
+  const frame = snapshot({
+    tick: 2,
+    shots: [{ id: 1, owner: 'p', x: 228.5, y: 200, vx: 330, vy: 0 }],
+    ack: tap.seq,
+    reload: PLAYER_RELOAD,
+  })
+  p.receive(frame, 'p', room, 33, 1)
+  p.draw(frame, 38)
+  p.receive({ ...frame, tick: 4, reload: PLAYER_RELOAD - 2 }, 'p', room, 66, 1)
+  assert.deepEqual(cues, [33])
+})
+
+test('a single tap beyond the prediction window only cues once, including confirmation', () => {
+  const cues: number[] = []
+  const p = new Prediction(() => cues.push(p.fireTime))
+  const start = snapshot()
+  p.receive(start, 'p', room, 500, 500)
+  p.command({ ...idle(), fire: true }, 501)
+  const release = p.command(idle(), 504)
+  assert.equal(p.draw(start, 508).shots.length, 1)
+  for (let tick = 2; tick <= 32; tick += 2) {
+    const confirmed = tick === 32
+    const f = snapshot({
+      tick,
+      ack: confirmed ? release.seq : 0,
+      reload: confirmed ? PLAYER_RELOAD - 1 : 0,
+      shots: confirmed ? [{ id: 1, owner: 'p', x: 234, y: 200, vx: 330, vy: 0 }] : [],
+    })
+    const time = 500 + dt * tick
+    p.receive(f, 'p', room, time, 500)
+    assert.equal(p.draw(f, time).shots.length, 1)
+  }
+  assert.deepEqual(cues, [508])
+  assert.equal(p.fireTime, 508)
+})
+
 test('held fire keeps five shell slots in sync without duplicate volleys, sounds or ammo refunds', () => {
   const s = new Simulation([{ id: 'p', bot: false }], 37, true)
   Object.assign(s.currentTanks[0], tank())
@@ -275,6 +398,73 @@ test('held fire keeps five shell slots in sync without duplicate volleys, sounds
     for (let i = 0; i < view.shots.length; i++) near(view.shots[i].x, real.shots[i].x)
   }
   assert.equal(sounds, 5)
+})
+
+test('one update confirming two volleys preserves both ages and the next firing cue', () => {
+  const s = new Simulation([{ id: 'p', bot: false }], 37, true)
+  Object.assign(s.currentTanks[0], tank())
+  s.walls.splice(4)
+  s['pickups'] = []
+  const match = { ...room, walls: s.walls }
+  let cues = 0
+  const p = new Prediction(() => cues++)
+  p.receive({ ...s.frame(), ack: 0, reload: 0 }, 'p', match, ping, ping)
+  const press = p.command({ ...idle(), fire: true }, 15.5 * dt)
+  for (let tick = 1; tick <= 14; tick++) s.step(new Map())
+  const start = { ...s.frame(), ack: 0, reload: 0 }
+  p.receive(start, 'p', match, 14 * dt + ping, ping)
+  const inputs = new Map([['p', press]])
+  for (let tick = 15; tick <= 34; tick++) s.step(tick < 16 ? new Map() : inputs)
+  const frame = {
+    ...s.frame(),
+    ack: press.seq,
+    reload: s.remainingReload('p'),
+    earlierVolleys: [{ tick: 16, lastId: s.frame().shots[0].id }],
+  }
+  p.draw(start, 34 * dt)
+  assert.equal(cues, 2)
+  p.receive(frame, 'p', match, 34 * dt + ping, ping)
+  const confirmed = p.draw(frame, 34 * dt + ping)
+  for (const [index, born] of [16, 33].entries()) {
+    const shown = visibleShot(confirmed.shots[index])
+    near(shown.x, frame.shots[index].x + 5.5 * (15 - (49 - born) * 0.2))
+  }
+  assert.equal(cues, 2)
+  assert.equal(p.draw(frame, 50 * dt).shots.length, 3)
+  assert.equal(cues, 3)
+
+  const release = p.command(idle(), 51 * dt)
+  const expiry = 16 + SHELL_LIFETIME
+  const late = snapshot({ tick: expiry - 2, ack: release.seq, shots: frame.shots })
+  p.receive(late, 'p', match, late.tick * dt, 0)
+  const remaining = p.draw(late, expiry * dt).shots
+  assert.deepEqual(remaining.map((s) => s.id), [frame.shots[1].id])
+})
+
+test('recovery after three volleys keeps the middle shell on its own trajectory and expiry tick', () => {
+  const p = new Prediction()
+  p.receive(snapshot(), 'p', room, ping, ping)
+  const shots = [1, 18, 35].map((tick, index) => ({
+    id: index + 1,
+    owner: 'p',
+    x: 223 + 5.5 * (37 - tick),
+    y: 200,
+    vx: 330,
+    vy: 0,
+  }))
+  const frame = snapshot({
+    tick: 36,
+    shots,
+    earlierVolleys: [{ tick: 1, lastId: 1 }, { tick: 18, lastId: 2 }],
+    reload: PLAYER_RELOAD - 1,
+  })
+  const time = 36 * dt + ping
+  p.receive(frame, 'p', room, time, ping)
+  const draw = p.draw(frame, time)
+  near(visibleShot(draw.shots[1]).x, shots[1].x + 5.5 * (15 - (51 - 18) * 0.2))
+  const late = snapshot({ tick: 18 + SHELL_LIFETIME - 1, shots: shots.slice(1) })
+  p.receive(late, 'p', room, 5000, 0)
+  assert.deepEqual(p.draw(late, 5000 + dt).shots.map((s) => s.id), [3])
 })
 
 test('wall collisions, speed boost and mouse steering use the shared movement limits', () => {
@@ -312,6 +502,134 @@ test('reconciliation smooths disagreement but never invents a kill or slides acr
   p.command({ ...idle(), up: true }, 132 * dt + 1)
   p.reset()
   assert.equal(p.draw(spawn, 133 * dt), spawn)
+})
+
+test('a knockout keeps confirmed shells moving but stops the driver and trigger', () => {
+  const p = new Prediction()
+  const local = { id: 1, owner: 'p', x: 300, y: 200, vx: 330, vy: 0 }
+  const remote = { ...local, id: 2, owner: 'other', y: 300 }
+  p.receive(snapshot(), 'p', room, ping, ping)
+  const live = snapshot({ tick: 2, shots: [local, remote], reload: PLAYER_RELOAD })
+  p.receive(live, 'p', room, ping + 2 * dt, ping)
+  const before = p.draw(live, ping + 2 * dt)
+  const dead = snapshot({
+    tick: 3,
+    tanks: [tank({ alive: false, ammo: 4 })],
+    shots: [{ ...local, x: local.x + 5.5 }, remote],
+    reload: PLAYER_RELOAD - 1,
+  })
+  p.receive(dead, 'p', room, ping + 3 * dt, ping)
+  p.command({ ...idle(), up: true, fire: true }, ping + 3 * dt + 1)
+  const after = p.draw(dead, ping + 3 * dt)
+  near(visibleShot(after.shots[0]).x - visibleShot(before.shots[0]).x, 5.5 * 0.8)
+  const later = p.draw(dead, ping + 6 * dt)
+  assert.deepEqual(later.tanks, dead.tanks)
+  assert.equal(later.shots.length, 2)
+  assert.equal(later.shots[1], remote)
+  assert.ok(visibleShot(later.shots[0]).x > visibleShot(after.shots[0]).x)
+})
+
+test('a known shell expires before a false contact without dropping other shots or refunding ammo', () => {
+  const p = new Prediction()
+  const shot = { id: 1, owner: 'p', x: 229, y: 200, vx: -330, vy: 0 }
+  const remote = { ...shot, id: 2, owner: 'other' }
+  const next = { ...shot, id: 3, y: 300 }
+  p.receive(snapshot(), 'p', room, 0, 0)
+  let frame = snapshot()
+  for (let tick = 2; tick <= SHELL_LIFETIME; tick += 2) {
+    const recent = tick === SHELL_LIFETIME
+    frame = snapshot({
+      tick,
+      tanks: [tank({ ammo: recent ? 3 : 4 })],
+      shots: recent ? [shot, remote, next] : [shot],
+      reload: recent ? PLAYER_RELOAD : Math.max(0, 2 + PLAYER_RELOAD - tick),
+    })
+    p.receive(frame, 'p', room, tick * dt, 0)
+  }
+  const before = p.draw(frame, (frame.tick + 1) * dt)
+  near(visibleShot(before.shots[0]).x, 223.5)
+  const after = p.draw(frame, (frame.tick + 2) * dt)
+  assert.deepEqual(after.shots.map((s) => s.id), [2, 3])
+  assert.equal(after.shots[0], remote)
+  near(after.shots[1].x, 218)
+  assert.equal(after.tanks[0].ammo, 3)
+  assert.equal(frame.shots.length, 3)
+})
+
+test('shell lifetime survives a snapshot stall and resets when the round changes', () => {
+  const p = new Prediction()
+  const shot = { id: 1, owner: 'p', x: 400, y: 200, vx: 330, vy: 0 }
+  p.receive(snapshot(), 'p', room, 0, 0)
+  const launched = snapshot({ tick: 2, shots: [shot], reload: PLAYER_RELOAD })
+  p.receive(launched, 'p', room, 2 * dt, 0)
+  const late = snapshot({ tick: SHELL_LIFETIME, shots: [shot] })
+  p.receive(late, 'p', room, late.tick * dt, 0)
+  assert.equal(p.draw(late, (late.tick + 1) * dt).shots.length, 1)
+  assert.equal(p.draw(late, (late.tick + 2) * dt).shots.length, 0)
+  p.reset()
+  p.receive(late, 'p', { ...room, round: 2 }, late.tick * dt, 0)
+  assert.equal(p.draw(late, (late.tick + 2) * dt).shots.length, 1)
+})
+
+test('a burst of buffered frames leaves the next movement and shot immediately responsive', () => {
+  const p = new Prediction()
+  p.receive(snapshot(), 'p', room, 100, 100)
+  let latest = snapshot()
+  for (let tick = 2; tick <= 60; tick += 2) {
+    latest = snapshot({ tick })
+    p.receive(latest, 'p', room, 1100, 100)
+  }
+  p.command({ ...idle(), up: true, right: true, fire: true }, 1101)
+  const draw = p.draw(latest, 1108)
+  assert.ok(draw.tanks[0].x > 200)
+  assert.ok(draw.tanks[0].angle > 0)
+  assert.equal(draw.shots.length, 1)
+})
+
+test('an explicit launch receipt survives both clock and tick gaps', () => {
+  for (const [tick, time] of [[24, 400], [20, 550]]) {
+    const p = new Prediction()
+    p.receive(snapshot(), 'p', room, 0, 0)
+    const first = { id: 1, owner: 'p', x: 400, y: 200, vx: 330, vy: 0 }
+    const shots = [first, { ...first, id: 2, x: 300 }]
+    const recovered = snapshot({
+      tick,
+      shots,
+      earlierVolleys: [{ tick: 1, lastId: 1 }],
+      reload: 18 + PLAYER_RELOAD - tick,
+    })
+    p.receive(recovered, 'p', room, time, 0)
+    const early = snapshot({ tick: SHELL_LIFETIME, shots })
+    p.receive(early, 'p', room, 4500, 0)
+    assert.equal(p.draw(early, 4500).shots.length, 2)
+    assert.deepEqual(p.draw(early, 4500 + dt).shots.map((s) => s.id), [2])
+    assert.equal(p.draw(early, 4500 + 18 * dt).shots.length, 0)
+  }
+})
+
+test('late confirmation of a held trigger keeps the next outstanding muzzle cue', () => {
+  const cues: number[] = []
+  const p = new Prediction(() => cues.push(p.fireTime))
+  const press = p.command({ ...idle(), fire: true }, -5, true)
+  const start = snapshot()
+  p.receive(start, 'p', room, ping, ping)
+  p.draw(start, ping)
+  p.draw(start, 18 * dt)
+  assert.deepEqual(cues, [ping, 18 * dt])
+  const first = { id: 1, owner: 'p', x: 234, y: 200, vx: 330, vy: 0 }
+  const delayed = snapshot({ tick: 2, shots: [first], ack: press.seq, reload: PLAYER_RELOAD - 1 })
+  p.receive(delayed, 'p', room, 700, ping)
+  assert.equal(p.draw(delayed, 700 + dt).shots.length, 2)
+  assert.deepEqual(cues, [ping, 18 * dt])
+  const next = snapshot({
+    tick: 18,
+    shots: [{ ...first, x: 322 }, { ...first, id: 2 }],
+    ack: press.seq,
+    reload: PLAYER_RELOAD,
+  })
+  p.receive(next, 'p', room, 700 + 16 * dt, ping)
+  assert.equal(p.draw(next, 700 + 18 * dt).shots.length, 3)
+  assert.equal(cues.length, 3)
 })
 
 test('a late packet can use already simulated shell flight without exceeding the stall cap', () => {

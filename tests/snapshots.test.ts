@@ -101,6 +101,36 @@ test('a one-bit prediction miss, signed zero, protection and Beast shield loss s
   }
 })
 
+test('adjacent knockout updates preserve exact shot positions and reject skipped baselines', () => {
+  const sim = arena('ffa', true)
+  const inputs = new Map(sim.currentTanks.map((tank) => [tank.id, { ...idle(), fire: true }]))
+  const encoder = new SnapshotEncoder()
+  const decoder = new SnapshotDecoder()
+  sim.step(inputs)
+  sim.step(inputs)
+  const first = sim.frame()
+  decoder.decode(encoder.encode(first))
+  assert.ok(first.shots.length > 5)
+  sim.step(inputs)
+  const odd = sim.frame()
+  odd.tanks[0].alive = false
+  const urgent = encoder.encode(odd, first)
+  assert.ok(urgent.length < encoder.encode(odd).length / 2)
+  assert.deepEqual(decoder.decode(urgent), odd)
+  sim.step(inputs)
+  const even = sim.frame()
+  const follow = encoder.encode(even, odd, first)
+  assert.ok(follow.length < encoder.encode(even).length / 2)
+  assert.deepEqual(decoder.decode(follow), even)
+  const missing = new SnapshotDecoder()
+  missing.decode(encoder.encode(first))
+  assert.throws(() => missing.decode(follow), /out of sequence/)
+  sim.step(inputs)
+  sim.step(inputs)
+  const normal = sim.frame()
+  assert.deepEqual(decoder.decode(encoder.encode(normal, even, odd)), normal)
+})
+
 test('odd ticks and changing rosters rebase prediction history before the next delta', () => {
   const sim = arena('ffa', false)
   const check = roundTrip()
@@ -142,6 +172,19 @@ test('per-seat receipts add three bytes without changing shared snapshot bodies 
   const next = { ...start, tick: 2 }
   assert.deepEqual(decoder.decode(encoder.encode(next, start)), next)
   assert.throws(() => decoder.decode(local.subarray(0, -1)))
+})
+
+test('each missed volley adds four bytes only to the recovering seat', () => {
+  const frame = { ...arena('ffa', true).frame(), tick: 9000 }
+  const shared = new SnapshotEncoder().encode(frame)
+  const earlierVolleys = [{ tick: 8965, lastId: 1311 }, { tick: 8982, lastId: 1324 }]
+  const recovered = withReceipt(shared, 512, 16, earlierVolleys)
+  const ordinary = withReceipt(shared, 512, 16)
+  assert.equal(recovered.length, ordinary.length + 8)
+  assert.deepEqual(new SnapshotDecoder().decode(recovered), { ...frame, ack: 512, reload: 16, earlierVolleys })
+  assert.deepEqual(withReceipt(shared, 512, 16, []), ordinary)
+  assert.deepEqual(new SnapshotDecoder().decode(ordinary), { ...frame, ack: 512, reload: 16 })
+  assert.throws(() => new SnapshotDecoder().decode(recovered.subarray(0, -1)))
 })
 
 test('one binary snapshot delivers a frame and ordinary lobby events still use text', () => {

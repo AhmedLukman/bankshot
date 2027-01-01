@@ -59,14 +59,26 @@ export const frames: { latest?: Frame; previous?: Frame; time: number; focusTick
 }
 export const socket: Socket<ToClient, ToServer> = io({
   ...clientOptions,
-  auth: { ...clientOptions.auth, prediction: true },
+  auth: { ...clientOptions.auth, prediction: true, volleyHistory: true },
   autoConnect: false,
 })
 export const prediction = new Prediction(playLocalFire)
+let countdownFire: Input | undefined
+
+function resetControls() {
+  countdownFire = undefined
+  prediction.reset()
+}
 
 export function sendInput(input: Input) {
   const phase = state.room?.phase
   if (!socket.connected || (phase !== 'playing' && phase !== 'countdown')) return
+  if (phase === 'countdown') {
+    // A press and release can both reach the server after GO. Send driving
+    // and aim as usual, but only commit a held trigger when play starts.
+    countdownFire = input.fire ? { ...input } : undefined
+    if (input.fire) input = { ...input, fire: false }
+  }
   const command =
     frames.latest?.ack === undefined
       ? input
@@ -75,8 +87,10 @@ export function sendInput(input: Input) {
 }
 let leaving: Session | undefined
 let latencyTimer: ReturnType<typeof setInterval> | undefined
+// Keep prediction on the last valid RTT if the HUD has no fresh sample.
+let predictionPing = 0
 function sessionChanged(session?: Session) {
-  prediction.reset()
+  resetControls()
   leaving = undefined
   set({ session, room: undefined })
   try {
@@ -94,9 +108,11 @@ function latency() {
   // A volatile ping can disappear while Engine.IO is upgrading. We need a
   // real RTT sample before the player starts driving, including on reconnect.
   socket.timeout(3500).emit('pingTime', (err, now) => {
-    if (err || !socket.connected || socket.io.engine.transport !== transport) return
+    if (!socket.connected || socket.io.engine.transport !== transport) return
     const ping = Date.now() - time
-    if (ping < 3000) set({ ping, offset: now - time - ping / 2 })
+    if (err || ping < 0 || ping >= 3000) return set({ ping: undefined })
+    predictionPing = ping
+    set({ ping, offset: now - time - ping / 2 })
   })
 }
 
@@ -109,7 +125,8 @@ socket.on('connect', async () => {
   if (session && (await send('resume', session)) && leaving === session) await send('leave')
 })
 socket.on('disconnect', () => {
-  prediction.reset()
+  resetControls()
+  predictionPing = 0
   clearInterval(latencyTimer)
   // Socket.IO flushes buffered packets before the next connect event. Commands
   // from the previous seat must never run before resume on the new connection.
@@ -128,13 +145,18 @@ socket.on('room', (room) => {
     room.round !== state.room?.round
   ) {
     frames.latest = frames.previous = undefined
-    prediction.reset()
+    resetControls()
   }
-  if (room.phase === 'playing' && state.room?.phase === 'countdown' && frames.latest) {
-    prediction.receive(frames.latest, state.session.id, room, performance.now(), state.ping ?? 0)
+  const starting = room.phase === 'playing' && state.room?.phase === 'countdown'
+  if (starting && frames.latest) {
+    prediction.receive(frames.latest, state.session.id, room, performance.now(), predictionPing)
   }
-  if (room.phase === 'finished' || room.phase === 'roundEnd') prediction.reset()
+  if (room.phase === 'finished' || room.phase === 'roundEnd') resetControls()
   set({ room })
+  if (starting && countdownFire) {
+    sendInput(countdownFire)
+    countdownFire = undefined
+  }
 })
 socket.on('score', (scores, points) => {
   const { room } = state
@@ -148,7 +170,7 @@ socket.on('frame', (frame) => {
   frames.previous = frames.latest && frames.latest.tick < frame.tick ? frames.latest : undefined
   frames.latest = frame
   frames.time = performance.now()
-  prediction.receive(frame, state.session.id, state.room, frames.time, state.ping ?? 0)
+  prediction.receive(frame, state.session.id, state.room, frames.time, predictionPing)
   if (!document.hidden) playFrame(frames.previous, frame, state.session.id)
 })
 

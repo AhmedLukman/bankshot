@@ -14,9 +14,17 @@ import {
   type Room,
   type ToClient,
   type ToServer,
+  type VolleyReceipt,
 } from '../shared/protocol.js'
-import { Simulation } from '../shared/simulation.js'
-import { SnapshotEncoder, STREAM, withReceipt } from '../shared/snapshots.js'
+import { PLAYER_RELOAD, SHELL_LIFETIME, Simulation } from '../shared/simulation.js'
+import {
+  resetsHistory,
+  SnapshotEncoder,
+  snapshotKind,
+  STREAM,
+  withReceipt,
+  type SnapshotKind,
+} from '../shared/snapshots.js'
 
 type GameSocket = Socket<ToServer, ToClient>
 type GameServer = Server<ToServer, ToClient>
@@ -32,6 +40,7 @@ type Guest = {
   stream: boolean
   history: number
   ack?: number
+  missedVolleys?: VolleyReceipt[]
 }
 type Timing = {
   countdownMs: number
@@ -48,6 +57,7 @@ const defaults: Timing = {
   deathmatchTicks: 300 * 60,
 }
 const stepMs = 1000 / 60
+const maxVolleyHistory = Math.ceil(SHELL_LIFETIME / PLAYER_RELOAD)
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const botNames = ['Sprocket', 'Clutch', 'Nitro', 'Axle', 'Rivet', 'Flint', 'Blitz', 'Chisel', 'Bolt']
 const beast = { id: 'beast', bot: true, team: 1, boss: true } as const
@@ -131,11 +141,17 @@ class Match {
 
   private forPlayer(guest: Guest, packet: Uint8Array) {
     if (guest.ack === undefined) return packet
-    return withReceipt(packet, guest.ack, this.sim!.remainingReload(guest.player.id))
+    const sim = this.sim!
+    // The normal reload receipt already identifies the most recent launch
+    // until its cooldown ends. Only send the missing history on recovery.
+    const earlier = guest.missedVolleys?.filter((v) => sim.currentTick - v.tick >= PLAYER_RELOAD)
+    guest.missedVolleys = undefined
+    return withReceipt(packet, guest.ack, sim.remainingReload(guest.player.id), earlier)
   }
 
   sync(guest: Guest) {
     guest.history = 0
+    guest.missedVolleys = undefined
     if (!this.sim || !guest.socket) return
     const frame = this.sim.frame()
     if (guest.stream) guest.socket.emit('snapshot', this.forPlayer(guest, this.encoder.encode(frame)))
@@ -145,21 +161,36 @@ class Match {
   // Share the same payload across all caught-up clients. If a transport is busy,
   // discard stale movement as before and give just that player a fresh keyframe
   // on the next writable tick. Never send a delta against a skipped snapshot.
-  private broadcast(frame: Frame, boundary = false) {
+  private broadcast(frame: Frame, kind: SnapshotKind) {
     const packets: Uint8Array[] = []
-    const reset = boundary || frame.tick % 300 === 0
+    const reset = resetsHistory(kind)
+    const urgent = kind === 'boundary' || kind === 'knockout'
+    // Older decoders only accept deltas spaced two ticks apart.
+    const adjacent = this.lastFrame?.tick === frame.tick - 1
     for (const guest of this.guests.values()) {
       const { socket } = guest
       if (!socket) continue
-      if (!boundary && !socket.conn.transport.writable) {
+      if (!urgent && !socket.conn.transport.writable) {
         guest.history = 0
+        if (guest.ack !== undefined && socket.handshake.auth?.volleyHistory === true) {
+          const reload = this.sim!.remainingReload(guest.player.id)
+          const tick = frame.tick + reload - PLAYER_RELOAD
+          if (reload && tick > (this.lastFrame?.tick ?? 0)) {
+            // IDs increase across all tanks. Each boundary separates volleys
+            // even if pellets hit before recovery. Bound storage to one lifetime.
+            const missed = (guest.missedVolleys ??= [])
+            if (missed.length >= maxVolleyHistory) missed.shift()
+            missed.push({ tick, lastId: frame.shots.at(-1)?.id ?? 0 })
+          }
+        }
         continue
       }
       if (!guest.stream) {
         socket.emit('frame', frame)
         continue
       }
-      const depth = reset ? 0 : guest.history
+      const legacyReset = adjacent && socket.handshake.auth?.adjacent !== true
+      const depth = reset || legacyReset ? 0 : guest.history
       const packet = (packets[depth] ??= this.encoder.encode(
         frame,
         depth >= 1 ? this.lastFrame : undefined,
@@ -227,7 +258,7 @@ class Match {
     }
     this.sim?.remove(id)
     this.publish()
-    if (this.sim) this.broadcast(this.sim.frame(), true)
+    if (this.sim) this.broadcast(this.sim.frame(), 'boundary')
   }
 
   keys(guest: Guest, raw: Input) {
@@ -280,6 +311,7 @@ class Match {
     this.state.scores = [0, 0]
     this.state.winner = null
     this.state.winnerName = undefined
+    this.state.finalScore = undefined
     this.state.winningTeam = null
     for (const p of this.state.players) p.score = 0
   }
@@ -309,7 +341,7 @@ class Match {
     state.phase = 'countdown'
     state.endsAt = Date.now() + this.timing.countdownMs
     this.publish()
-    this.broadcast(this.sim.frame(), true)
+    this.broadcast(this.sim.frame(), 'boundary')
   }
 
   private advance() {
@@ -359,8 +391,8 @@ class Match {
           : this.roundScore(sim)
       // A score update can make the transport busy on this same tick. Queue
       // the knockout with it, even between the usual 30 Hz movement updates.
-      if (ended || kills.length) this.broadcast(sim.frame(), true)
-      else if (sim.currentTick % 2 === 0) this.broadcast(sim.frame())
+      const kind = ended ? 'boundary' : snapshotKind(sim.currentTick, sim.knockout)
+      if (kind) this.broadcast(sim.frame(), kind)
       if (ended) {
         this.publish()
         return
@@ -431,6 +463,7 @@ class Match {
     } else {
       const best = Math.max(...state.players.map((p) => p.score))
       const leaders = state.players.filter((p) => p.score === best)
+      state.finalScore = best
       state.winner = leaders.length === 1 ? leaders[0].id : null
     }
     state.phase = 'finished'

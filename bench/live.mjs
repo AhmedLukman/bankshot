@@ -37,7 +37,9 @@ try {
   let code
   for (let i = 0; i < count; i++) {
     const socket = io(url, {
-      ...(i === 1 ? {} : { ...streamOptions, auth: { ...streamOptions.auth, prediction: true } }),
+      ...(i === 1
+        ? {}
+        : { ...streamOptions, auth: { ...streamOptions.auth, prediction: true, volleyHistory: true } }),
       transports: ['websocket'],
       forceNew: true,
       reconnection: false,
@@ -91,7 +93,7 @@ try {
   for (const [tick, f] of after.frames) {
     if (!before.frames.has(tick)) continue
     // Per-seat confirmation data isn't part of the public world state.
-    const { ack, reload, ...world } = f
+    const { ack, reload, earlierVolleys, ...world } = f
     assert.ok(Number.isInteger(ack) && Number.isInteger(reload))
     assert.deepEqual(JSON.parse(JSON.stringify(world)), before.frames.get(tick))
     common++

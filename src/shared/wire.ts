@@ -74,7 +74,7 @@ class ServerDecoder extends Decoder {
 
 export const serverParser = { Encoder: ServerEncoder, Decoder: ServerDecoder }
 export const streamOptions = {
-  auth: { stream: STREAM },
+  auth: { stream: STREAM, adjacent: true },
   parser: { Encoder: ClientEncoder, Decoder: ClientDecoder },
 }
 

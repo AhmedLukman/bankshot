@@ -13,6 +13,7 @@ import {
   type ToServer,
 } from '../src/shared/protocol.js'
 import { Simulation } from '../src/shared/simulation.js'
+import { SnapshotEncoder } from '../src/shared/snapshots.js'
 import { clientOptions, serverParser } from '../src/shared/wire.js'
 
 const tank = { name: 'Pat', model: 0, color: 0 }
@@ -44,7 +45,10 @@ async function createClients(
     Array.from({ length: count }, async (_, index) => {
       const socket: Socket<ToClient, ToServer> = dial(url, {
         ...clientOptions,
-        auth: index < predicting ? { ...clientOptions.auth, prediction: true } : clientOptions.auth,
+        auth:
+          index < predicting
+            ? { ...clientOptions.auth, prediction: true, volleyHistory: true }
+            : { ...clientOptions.auth, adjacent: false },
         transports: ['websocket'],
         forceNew: true,
         reconnection: false,
@@ -227,6 +231,37 @@ for (const decisive of [false, true]) {
   )
 }
 
+test('a finished free-for-all keeps the tied score after both leaders leave and clears it on rematch', async (t) => {
+  const [a, b, c, d] = await createClients(t, 4, { deathmatchTicks: 4 })
+  const host = session(await a.send('create', tank))
+  const other = session(await b.send('join', host.code, tank))
+  const third = session(await c.send('join', host.code, tank))
+  await d.send('join', host.code, tank)
+  await a.send('respawn', true)
+  const { step } = Simulation.prototype
+  t.mock.method(
+    Simulation.prototype,
+    'step',
+    function (this: Simulation, inputs: Parameters<typeof step>[0]) {
+      step.call(this, inputs)
+      if (this.currentTick <= 2) return [host.id, other.id]
+      return this.currentTick === 3 ? [third.id] : []
+    },
+  )
+  await a.send('start')
+  await t.waitFor(() => assert.equal(d.room.phase, 'finished'))
+  assert.deepEqual(d.room.players.map((p) => p.score), [2, 2, 1, 0])
+  await a.send('leave')
+  await b.send('leave')
+  await t.waitFor(() => assert.equal(d.room.players.length, 2))
+  assert.equal(d.room.phase, 'finished')
+  assert.equal(d.room.winner, null)
+  assert.equal(d.room.finalScore, 2)
+  const restart = new Promise<Room>((resolve) => d.socket.once('room', resolve))
+  assert.ok((await c.send('start')).ok)
+  assert.equal((await restart).finalScore, undefined)
+})
+
 test('prediction receipts are per player and only acknowledge simulated commands', async (t) => {
   const [host, guest, old] = await createClients(t, 3, { predicting: 2, countdownMs: 500 })
   const seat = session(await host.send('create', tank))
@@ -292,6 +327,49 @@ test('one slow connection can miss updates and recover without stalling anyone e
   const shared = [...recovered.keys()].filter((tick) => normal.has(tick))
   assert.ok(shared.length >= 3)
   for (const tick of shared) assert.deepEqual(recovered.get(tick), normal.get(tick))
+})
+
+test('a delayed shooter alone receives all missing launches when a third volley is in flight', async (t) => {
+  const [host, peer] = await createClients(t, 2, { predicting: 2 })
+  const { code, id } = session(await host.send('create', tank))
+  await peer.send('join', code, tank)
+  const received = [host, peer].map(({ socket }) => {
+    const frames = new Map<number, Frame>()
+    socket.on('frame', (frame) => frames.set(frame.tick, frame))
+    return frames
+  })
+  const { step } = Simulation.prototype
+  t.mock.method(
+    Simulation.prototype,
+    'step',
+    function (this: Simulation, inputs: Parameters<typeof step>[0]) {
+      if (!this.currentTick) {
+        this.walls.splice(4)
+        this['pickups'] = []
+        Object.assign(this.currentTanks[0], { x: 200, y: 200, angle: 0 })
+        Object.assign(this.currentTanks[1], { x: 600, y: 500 })
+      }
+      inputs.set(id, { ...idle(), fire: true, seq: 7 })
+      if (this.currentTick <= 35) {
+        host.transport.writable = this.currentTick === 35
+      }
+      return step.call(this, inputs)
+    },
+  )
+  await host.send('start')
+  await t.waitFor(() => assert.ok(host.frame?.tick >= 40 && peer.frame?.tick >= 40), { timeout: 3000 })
+  const recovery = received[0].get(36)!
+  assert.equal(received[0].has(2), false)
+  assert.equal(received[0].has(18), false)
+  assert.equal(recovery.shots.length, 3)
+  assert.equal(recovery.ack, 7)
+  assert.equal(recovery.reload, 16)
+  assert.deepEqual(recovery.earlierVolleys, [
+    { tick: 1, lastId: recovery.shots[0].id },
+    { tick: 18, lastId: recovery.shots[1].id },
+  ])
+  assert.ok([...received[1].values()].every((f) => !f.earlierVolleys))
+  assert.equal(host.frame.earlierVolleys, undefined)
 })
 
 test('host settings, custom tank, team balance, removals, and bot-only cleanup', async (t) => {
@@ -403,6 +481,51 @@ test('refresh replaces an old socket, resumes a running match, and an expired ho
   assert.equal((await b.send('bot')).ok, true)
 })
 
+test('a wall ricochet broadcasts a self-knockout on its exact tick without awarding points', async (t) => {
+  const [host, peer] = await createClients(t, 2, { predicting: 1 })
+  const seat = session(await host.send('create', tank))
+  await peer.send('join', seat.code, tank)
+  await host.send('respawn', true)
+  const packets = [host, peer].map(({ socket }) => {
+    const sizes = new Map<number, number>()
+    socket.io.engine.on('data', (data) => {
+      if (typeof data === 'string') return
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
+      sizes.set(bytes[0] | (bytes[1] << 8), bytes.length)
+    })
+    return sizes
+  })
+  const seen = [host, peer].map(({ socket }) => {
+    const frames: Frame[] = []
+    socket.on('frame', (frame) => frames.push(frame))
+    return frames
+  })
+  const { step } = Simulation.prototype
+  t.mock.method(
+    Simulation.prototype,
+    'step',
+    function (this: Simulation, inputs: Parameters<typeof step>[0]) {
+      if (this.currentTick) return step.call(this, inputs)
+      this.walls.splice(4, this.walls.length, { x: 300, y: 100, w: 12, h: 200 })
+      this['pickups'] = []
+      Object.assign(this.currentTanks[0], { x: 282, y: 200, angle: 0 })
+      Object.assign(this.currentTanks[1], { x: 600, y: 200 })
+      return step.call(this, new Map([[seat.id, { ...idle(), fire: true }]]))
+    },
+  )
+  assert.ok((await host.send('start')).ok)
+  await t.waitFor(() => assert.ok(host.frame?.tick >= 6 && peer.frame?.tick >= 6))
+  for (const frames of seen) {
+    assert.equal(frames.find((f) => f.tick === 1)?.tanks[0].alive, false)
+    assert.equal(frames.some((f) => f.tick === 3), false)
+  }
+  const fullSize = new SnapshotEncoder().encode(seen[1].find((f) => f.tick === 1)!).length
+  assert.ok(packets[0].get(1)! < fullSize)
+  assert.equal(packets[1].get(1), fullSize, 'older clients need a keyframe between movement ticks')
+  assert.deepEqual(peer.room.players.map((p) => p.score), [0, 0])
+  assert.equal(host.room.phase, 'playing')
+})
+
 test('ongoing matches deliver the knockout tick immediately and keep later snapshots decodable', async (t) => {
   const [host, peer] = await createClients(t, 2, { predicting: 1 })
   const seat = session(await host.send('create', tank))
@@ -419,7 +542,8 @@ test('ongoing matches deliver the knockout tick immediately and keep later snaps
     'step',
     function (this: Simulation, inputs: Parameters<typeof step>[0]) {
       step.call(this, inputs)
-      return this.currentTick === 3 || this.currentTick === 6 ? [seat.id] : []
+      this.knockout = this.currentTick === 3 || this.currentTick === 6
+      return this.knockout ? [seat.id] : []
     },
   )
   assert.ok((await host.send('start')).ok)

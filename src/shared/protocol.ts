@@ -52,6 +52,7 @@ export type Tank = Vec & {
   ammo: number
 }
 export type Shot = Vec & { id: number; owner: string; vx: number; vy: number }
+export type VolleyReceipt = { tick: number; lastId: number }
 export type Frame = {
   tick: number
   tanks: Tank[]
@@ -60,6 +61,8 @@ export type Frame = {
   // Only present on the receiving player's prediction stream.
   ack?: number
   reload?: number
+  // Skipped volleys whose launch times can no longer be inferred from reload.
+  earlierVolleys?: VolleyReceipt[]
 }
 export type Phase = 'lobby' | 'countdown' | 'playing' | 'roundEnd' | 'finished'
 export type Room = {
@@ -76,6 +79,7 @@ export type Room = {
   round: number
   winner: string | null
   winnerName?: string // Keep the round result even if the winner leaves mid-banner.
+  finalScore?: number // Free-for-all deathmatch leaders can leave after a draw.
   walls: Wall[]
   endsAt: number // epoch ms for countdown, roundEnd (0 otherwise)
 }

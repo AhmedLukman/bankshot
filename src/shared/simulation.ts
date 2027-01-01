@@ -396,6 +396,8 @@ export class Simulation {
   private readonly commands: Input[] = []
   private shots: Projectile[] = []
   private kills: string[] = []
+  // Includes self-hits, which have no scoring credit in step()'s return value.
+  knockout = false
   private pickups: Pickup[] = []
   private tick = 0
   private serial = 0
@@ -684,6 +686,7 @@ export class Simulation {
       if (tank.power === 'shield') tank.power = null
       else {
         tank.alive = false
+        this.knockout = true
         tank.power = null
         driver.respawn = this.tick + 2 * HZ
         if (!self) this.kills.push(shot.owner)
@@ -713,6 +716,7 @@ export class Simulation {
     this.tick++
     this.collisionWalls.sync(this.walls)
     this.kills = []
+    this.knockout = false
     if (this.respawn) this.respawnTanks()
     if (this.tick % (HZ * 5) === 0 && this.pickups.length < 4) this.drop()
     const { active, commands } = this

@@ -312,7 +312,7 @@ export function Match({ room, me, offset, ping, menu, blocked, controls }: Props
                   ? 'Squad ' + room.scores[0] + ' – ' + room.scores[1] + ' Beast'
                   : teams
                     ? 'Blue ' + room.scores[0] + '  –  ' + room.scores[1] + ' Red'
-                    : players[0].score + ' ' + (respawn ? 'kills' : 'round wins')}
+                    : (room.finalScore ?? players[0].score) + ' ' + (respawn ? 'kills' : 'round wins')}
               </p>
               {me.id === room.host ? (
                 <>

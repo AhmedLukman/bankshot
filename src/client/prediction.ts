@@ -16,14 +16,17 @@ import {
   projectileStep,
   resolveWalls,
   SHELL,
+  SHELL_LIFETIME,
   volley,
 } from '../shared/simulation.js'
 
 const interval = 1000 / HZ
 const maxLead = 24 // Limit work and speculative motion during a network stall.
-type Command = { input: Input; at: number }
+type Trigger = { previews: number }
+type Command = { input: Input; at: number; trigger?: Trigger }
+const released: Command = { input: idle(), at: -Infinity }
 type Flight = Shot & { contact?: string }
-type Shell = Flight & { armed: boolean; born: number; sampleAt: number; display?: Flight }
+type Shell = Flight & { armed: boolean; born: number; sampleAt: number; display?: Flight; expired?: boolean }
 type Sample = { frame: Frame; tank: Tank; start: number; received: number; lag: number }
 
 // Keep the simulator on the input timeline. The renderer samples the same path
@@ -46,23 +49,22 @@ function shell(shot: Shot, born: number, elapsed: number, lag: number): Shell {
 export class Prediction {
   private readonly walls = new CollisionWalls()
   private readonly pending: Command[] = []
-  private held = idle()
+  private held = released
   private sequence = 0
   private base?: Sample
   private readonly launches = new Map<number, number>()
   private readonly allies = new Set<string>()
   private correction = { x: 0, y: 0, angle: 0 }
-  private fired = -Infinity
   fireTime = -Infinity
 
   constructor(private readonly fireSound: () => void = () => {}) {}
 
   reset() {
     this.pending.length = 0
-    this.held = idle()
+    this.held = released
     this.base = undefined
     this.launches.clear()
-    this.fired = this.fireTime = -Infinity
+    this.fireTime = -Infinity
     this.correction = { x: 0, y: 0, angle: 0 }
   }
 
@@ -71,37 +73,63 @@ export class Prediction {
     // The controller reuses its key state. Keep an immutable copy per transition.
     const sent = { ...input, seq: this.sequence }
     if (input.aim) sent.aim = { ...input.aim }
-    if (countdown) this.pending.length = 0
+    const previous = this.pending.at(-1) ?? this.held
+    if (countdown && !sent.fire && previous.trigger) {
+      // Cancel completed taps only. Driving and aim are already in flight and
+      // need to replay up to the tick when the release reaches the server.
+      for (const c of this.pending) c.trigger = undefined
+    }
+    const trigger = sent.fire ? (previous.trigger ?? { previews: 0 }) : undefined
     if (this.pending.length >= 128) this.pending.shift()
-    this.pending.push({ input: sent, at: time })
+    this.pending.push({ input: sent, at: time, trigger })
     return sent
   }
 
   receive(frame: Frame, id: string, room: Room, time: number, ping: number) {
     const tank = frame.tanks.find((t) => t.id === id)
+    // The room event resets prediction at each round boundary. Roster
+    // refreshes during the same countdown must keep queued controls.
+    if (room.phase === 'countdown' && !this.base && tank && frame.ack !== undefined) return
     if (!tank || frame.ack === undefined || room.phase !== 'playing') return this.reset()
     const last = this.base
-    const continuous =
-      last &&
-      last.tank.id === id &&
-      frame.tick >= last.frame.tick &&
-      frame.tick - last.frame.tick < maxLead &&
-      time - last.received < 400
+    // Smooth jitter on the simulation clock, but rebase after a stall. A burst
+    // of queued frames can otherwise push the next start ahead of local input.
+    const sameRound = last && last.tank.id === id && frame.tick >= last.frame.tick
+    const target = time - Math.min(ping, (maxLead - 3) * interval)
+    const next = sameRound ? last.start + (frame.tick - last.frame.tick) * interval : target
+    const adjusted = next + Math.max(-2, Math.min(2, (target - next) * 0.12))
+    const timely = sameRound && frame.tick - last.frame.tick < maxLead && time - last.received < 400
+    const continuous = timely && adjusted <= time && time - adjusted < maxLead * interval
+    const start = continuous ? adjusted : target
     const before = continuous && last.tank.alive && tank.alive ? this.replay(last, time) : undefined
     const ack = this.pending.findIndex((c) => c.input.seq === frame.ack)
+    const launched = frame.tick + (frame.reload ?? 0) - PLAYER_RELOAD
+    // The server's launch receipts stay authoritative across clock resets.
+    const fresh = sameRound && frame.reload && launched > last.frame.tick
+    const earlier = sameRound ? frame.earlierVolleys?.filter((v) => v.tick > last.frame.tick) : undefined
+    const confirmed = (earlier?.length ?? 0) + (fresh ? 1 : 0)
+    for (let i = 0; i < confirmed; i++) {
+      // A receipt can cover both edges of a tap, or several heartbeats.
+      // Retire one preview from the acknowledged press, even if its estimated
+      // launch tick drifted while the command was in flight.
+      const preview = this.held.trigger?.previews
+        ? this.held.trigger
+        : this.pending.find((c, index) => index <= ack && c.trigger?.previews)?.trigger
+      if (!preview) {
+        // A timely receipt can beat the first draw even when a small clock
+        // adjustment was needed. Never stack stale sounds after a stall.
+        if (timely) this.fire(time)
+        break
+      }
+      preview.previews--
+    }
     if (ack >= 0) {
-      this.held = this.pending[ack].input
+      this.held = this.pending[ack]
       this.pending.splice(0, ack + 1)
     }
-
-    // Advance the simulation clock by actual server ticks. Ease toward measured
-    // RTT so packet jitter doesn't translate into a twitch on every update.
-    const target = time - Math.min(ping, (maxLead - 3) * interval)
-    let start = target
-    if (continuous) {
-      const next = last.start + (frame.tick - last.frame.tick) * interval
-      start = next + Math.max(-2, Math.min(2, (target - next) * 0.12))
-    } else {
+    if ((!sameRound || !tank.alive) && this.held.trigger) this.held.trigger.previews = 0
+    if (!sameRound) {
+      this.launches.clear()
       this.walls.sync(room.walls)
       this.allies.clear()
       if (room.mode !== 'ffa') {
@@ -109,20 +137,17 @@ export class Prediction {
         for (const p of room.players) if (p.team === team && p.id !== id) this.allies.add(p.id)
       }
     }
-    // A newly confirmed volley has the same launch tick as its reload timer.
-    // Carry that age across packets; speculative shot IDs are only draw-order
-    // placeholders and can change when other shots disappear.
-    if (!continuous) this.launches.clear()
+    // A stall resets the interpolation clock, but surviving server IDs keep
+    // their launch ticks. Speculative IDs never enter this map.
     for (const key of this.launches.keys()) {
       if (!frame.shots.some((s) => s.id === key)) this.launches.delete(key)
     }
-    const launched = frame.tick + (frame.reload ?? 0) - PLAYER_RELOAD
     for (const s of frame.shots) {
       if (s.owner !== id || this.launches.has(s.id)) continue
       // On reconnect the same snapshot may contain multiple older volleys.
       // With no observed launch, keep those shots close to server time.
-      const fresh = continuous && frame.reload && launched > last.frame.tick
-      this.launches.set(s.id, fresh ? launched : -Infinity)
+      const born = earlier?.find((v) => s.id <= v.lastId)?.tick ?? (fresh ? launched : -Infinity)
+      this.launches.set(s.id, born)
     }
     const rtt = (time - target) / interval
     const lag = continuous ? last.lag + Math.max(-0.15, Math.min(0.15, rtt - last.lag)) : rtt
@@ -141,15 +166,9 @@ export class Prediction {
         error.angle = before.angle - after.angle
       }
     }
-    if (continuous && frame.reload && frame.reload > (last.frame.reload ?? 0)) {
-      this.fire(frame.tick + frame.reload - PLAYER_RELOAD, time)
-    }
   }
 
-  private fire(tick: number, time: number) {
-    // Replaying a held trigger or confirming a volley must not kick twice.
-    if (tick - this.fired < PLAYER_RELOAD / 2) return
-    this.fired = tick
+  private fire(time: number) {
     this.fireTime = time
     this.fireSound()
   }
@@ -183,9 +202,12 @@ export class Prediction {
         shells.push(shot)
       }
     }
-    let command = this.held,
-      cursor = 0,
+    // A knockout stops the driver, but shells already in flight keep their timeline.
+    let current = tank.alive ? this.held : released,
+      cursor = tank.alive ? 0 : this.pending.length,
       ready = frame.reload ?? 0
+    let lastTrigger: Trigger | undefined
+    let volleys = 0
     // Stop the preview at potential impacts. Only a server frame can remove
     // another tank, absorb a shield hit or give the player their ammo back.
     const impact = (shot: Shell) => {
@@ -205,12 +227,13 @@ export class Prediction {
     const steps = Math.ceil(elapsed - 1e-8)
     for (let i = 1; i <= steps; i++) {
       const at = Math.min(time, start + i * interval)
-      let tap = false
+      let tap: Trigger | undefined
       while (cursor < this.pending.length && this.pending[cursor].at <= at) {
-        const next = this.pending[cursor++].input
-        if (next.fire && !command.fire) tap = true
-        command = next
+        const next = this.pending[cursor++]
+        if (next.trigger && !current.trigger) tap = next.trigger
+        current = next
       }
+      const command = current.input
       const x = tank.x,
         y = tank.y,
         angle = tank.angle
@@ -219,8 +242,18 @@ export class Prediction {
         if (command.up || command.down) this.separate(tank, frame.tanks)
       }
       if (shells) {
-        if ((command.fire || tap) && i >= ready && tank.ammo) {
-          this.fire(frame.tick + i, time)
+        const trigger = current.trigger ?? tap
+        if (trigger && i >= ready && tank.ammo) {
+          // Replays can move the same launch to another tick. Count volleys
+          // within a press so holding fire still cues each successive reload.
+          if (lastTrigger !== trigger) {
+            lastTrigger = trigger
+            volleys = 0
+          }
+          if (++volleys > trigger.previews) {
+            trigger.previews = volleys
+            this.fire(time)
+          }
           ready = i + PLAYER_RELOAD
           tank.protected = false
           for (const delta of volley(tank)) {
@@ -240,6 +273,11 @@ export class Prediction {
         }
         for (const s of shells) {
           if (s.contact) continue
+          if (s.born !== -Infinity && i - s.born >= SHELL_LIFETIME) {
+            // The display can still be sampling a position before expiry.
+            s.expired = s.sampleAt + 1e-8 >= s.born + SHELL_LIFETIME
+            continue
+          }
           const sx = s.x,
             sy = s.y
           projectileStep(s, this.walls, s.born === i, impact)
@@ -276,20 +314,27 @@ export class Prediction {
 
   draw(interpolated: Frame, time: number): Frame {
     const base = this.base
-    if (!base?.tank.alive || base.frame.tick !== interpolated.tick) return interpolated
+    if (!base || base.frame.tick !== interpolated.tick) return interpolated
     const id = base.tank.id
+    if (!base.tank.alive && !base.frame.shots.some((s) => s.owner === id)) return interpolated
     const shells: Shell[] = []
     const tank = this.replay(base, time, shells)
     const tanks = interpolated.tanks.slice()
     const index = tanks.findIndex((t) => t.id === id)
     if (index < 0) return interpolated
-    tanks[index] = tank
+    if (tank.alive) tanks[index] = tank
     if (!shells.length) return { ...interpolated, tanks }
     // Existing shells retain their server IDs and order. Only unconfirmed
     // shots are appended, so the effect renderer can still scan linearly.
-    const shots = interpolated.shots.slice()
+    const shots: Shot[] = []
     let local = 0
-    for (let i = 0; i < shots.length; i++) if (shots[i].owner === id) shots[i] = shells[local++]
+    for (const s of interpolated.shots) {
+      if (s.owner !== id) shots.push(s)
+      else {
+        const predicted = shells[local++]
+        if (!predicted.expired) shots.push(predicted)
+      }
+    }
     for (; local < shells.length; local++) shots.push(shells[local])
     return { ...interpolated, tanks, shots }
   }

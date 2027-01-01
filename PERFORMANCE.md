@@ -1,28 +1,30 @@
 # Bankshot performance measurements
 
-The repeatable snapshot traffic and local controls sections reflect the latest gameplay settings. The sustained fire, simulation comparison and browser workload sections document the original optimization run. Gameplay and art have changed since that run.
+The sustained fire and repeatable snapshot traffic sections use the current build. The local controls, simulation and browser workload sections document earlier runs. Gameplay and art have changed since those measurements.
 
 ## Ten players under sustained fire
 
-**The server sent 97.13% fewer WebSocket bytes** in a 60.03-second local match with ten independent clients. Players steered and held fire in Free for All with respawns enabled. The test included the countdown, game updates, score changes, heartbeats and latency checks.
+**The server sent 97.51% fewer WebSocket bytes with the binary stream than with JSON** in a 60.01-second local match with ten independent clients. Players steered and held fire in Free for All with respawns enabled. The test included the countdown, game updates, score changes, heartbeats and latency checks.
 
-Two non-host clients watched the same fight. One used the previous JSON format and one used the new binary stream. They received 7,775,389 and 222,805 bytes respectively. All 1,657 common updates matched after accounting for JSON's treatment of signed zero. Multiplying each seat's measured rate by ten gives **4,662.87 MB/h before and 133.62 MB/h after** for the whole room.
+Two non-host clients watched the same fight. One used the previous JSON format and one used the current binary stream. They received 8,783,122 and 218,594 bytes respectively. All 1,790 common updates matched after accounting for JSON's treatment of signed zero. Multiplying each seat's measured rate by ten gives **5,269.07 MB/h with JSON and 131.14 MB/h with binary** for the whole room.
 
-At that rate, an illustrative 5 GB outbound budget covers about **37.4 room-hours**, up from 1.07. Allow extra capacity for asset downloads, joining, reconnects and transport overhead. The extrapolation assumes all players refresh to the current client. This local measurement cannot predict a hosting invoice or internet latency.
+At that rate, an illustrative 5 GB outbound budget covers about **38.1 room-hours** with binary or 0.95 with JSON. Allow extra capacity for asset downloads, joining, reconnects and transport overhead. The extrapolation assumes all players refresh to the current client. This local measurement cannot predict a hosting invoice or internet latency.
 
 ## Repeatable snapshot traffic
 
-Each row uses five 30-second Free for All replays with respawns and seeds 1 through 5. AI supplies repeatable movement and firing for every slot. The projection gives each slot a separate WebSocket connection. Real server bots use no outbound connection. The table counts only server snapshots and their WebSocket headers, in decimal MB. It excludes scores, lobby traffic, heartbeats and static assets.
+Each row uses five 30-second Free for All replays with respawns and seeds 1 through 5. AI supplies repeatable movement and firing for every slot. The projection gives each slot a separate WebSocket connection. Real server bots use no outbound connection. The table counts only server snapshots and their WebSocket headers, in decimal MB. It includes the opening snapshot of each replay, regular movement updates and immediate updates on all knockouts, including self-hits. It excludes scores, lobby traffic, heartbeats and static assets.
 
-| Players | Before, MB/h per room | After, MB/h per room | Reduction |
+| Players | JSON, MB/h per room | Binary, MB/h per room | Reduction |
 | ---: | ---: | ---: | ---: |
-| 2 | 119.53 | 5.10 | 95.74% |
-| 5 | 579.73 | 22.60 | 96.10% |
-| 10 | 2,305.38 | 76.16 | 96.70% |
+| 2 | 120.28 | 5.11 | 95.75% |
+| 5 | 587.75 | 23.17 | 96.06% |
+| 10 | 2,374.21 | 81.27 | 96.58% |
 
-The replay and sustained-fire test have different firing patterns and count different messages. Two independent replays produced identical byte counts. With ten players, the mean snapshot shrank from 2,134.61 to 70.52 bytes per recipient. The two runs recorded median encoding times of 9.71 and 9.37 microseconds for JSON and 1.81 microseconds for binary. Each median covers seven timed passes after two warmups.
+The replay and sustained-fire test have different firing patterns and count different messages. Two independent replays produced identical byte counts. With ten players, the mean snapshot shrank from 2,133.85 to 73.04 bytes per recipient. The two runs recorded median encoding times of 16.20 and 16.04 microseconds for JSON and 3.03 and 2.99 microseconds for binary. Each median covers seven timed passes after two warmups.
 
-The server sends changed fields, reuses the snapshot body across players who have the same history and sends scores separately from the room layout. Both endpoints use exactly the same arithmetic for predictable motion. Any difference uses the original 64-bit value. Clients receive full snapshots every five seconds, on round boundaries and after skipped updates.
+The server sends changed fields, reuses the snapshot body across players who have the same history and sends scores separately from the room layout. Both endpoints use exactly the same arithmetic for predictable motion. Any difference uses the original 64-bit value. Clients receive full snapshots every five seconds, on round boundaries and after skipped updates. Updated clients can also decode changes one tick apart when a knockout falls between movement updates. Older clients receive full snapshots for those intervals.
+
+In a separate stress test, ten scripted players held fire for 3,600 ticks on each of five maps, using seeds 1 through 5 and the live benchmark's steering pattern every six ticks. Compared with the binary stream at commit `f6ca7a1`, the current stream sent **40.82% fewer snapshot bytes** per recipient, from 1,514,638 to 896,304. It delivered 9,572 snapshots instead of 9,175 because self-hits now go out immediately. Each decoded snapshot matched the simulation.
 
 ## Local controls
 
@@ -38,7 +40,7 @@ All 24 inputs in the updated build appeared on the first draw after the keypress
 
 The browser immediately previews your tank and shots. It uses the same movement, reload, wall and ricochet rules as the server. On each update it replays pending controls, smooths small position corrections and leaves other players on the normal interpolation timeline. It limits prediction to 24 ticks (400 ms) during stalls. The server decides hits, eliminations, pickups and scores.
 
-The numbers above include three extra bytes per snapshot for the last processed input number and remaining reload time. In the ten-player replay this adds 3.24 MB per room-hour. Input numbers add two bytes per command, bringing keyboard and touch payloads to three bytes and mouse commands with aim coordinates to 19 bytes.
+The numbers above include three extra bytes per snapshot for the last processed input number and remaining reload time. In the ten-player replay this adds 3.34 MB of payload per room-hour. If a connection skips entire reloads, its recovery snapshot can carry four additional bytes per missed volley, up to 60 bytes. The replay assumes no skipped updates. Input numbers add two bytes per command, bringing keyboard and touch payloads to three bytes and mouse commands with aim coordinates to 19 bytes.
 
 ## Simulation
 
@@ -72,7 +74,8 @@ The download comparison uses response body sizes from the original production bu
 ## Checks and reproduction
 
 - Run `npm test` for the current test count and results. The suite covers movement, game rules, packet precision, missed updates, reconnects and all six mode and respawn combinations.
-- Across 180 paired matches, the previous and optimized simulations produced identical snapshots and kill credits for 330,451 ticks. The network replay checked all 13,500 decoded snapshots for exact equality.
+- A comparison with `f6ca7a1` covered all three modes with respawns on and off. Simulation snapshots and kill credits matched on all 36,000 ticks across 90 rounds.
+- Across 180 paired matches, the previous and optimized simulations produced identical snapshots and kill credits for 330,451 ticks. The current network replay checked all 13,725 decoded snapshots for exact equality.
 - The client replay matched 10,800 interpolated frames and 329 audio cues. The 3D checks compared 181,312 triangles across the tank models. Coordinates and normals agreed within 0.000000135.
 - Both the Windows production server and the Linux Docker image passed ten-client sessions with a reconnect and an HTTP polling client.
 
