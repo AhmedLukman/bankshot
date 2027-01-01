@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { COLORS, HEIGHT, MAX_SHOTS, WIDTH, type Frame, type Member, type Room } from '../shared/protocol.js'
 import { drive, type Controls } from './controls.js'
-import { frames, send, socket } from './network.js'
+import { frames, prediction, send, sendInput } from './network.js'
 import { drawArena } from './arena.js'
 import { countdownPosition } from './markers.js'
 import { ShotKey } from './ShotKey.js'
@@ -98,6 +98,7 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
   const [hud, update] = useState(() => ({ time: Date.now(), frame: frames.latest }))
   const sampled = useRef(hud)
   const [goPosition, showGo] = useState<string>()
+  const [predictedAmmo, setAmmo] = useState<number>()
   const previousPhase = useRef(phase)
   const teams = mode === 'teams',
     beast = mode === 'beast'
@@ -129,10 +130,26 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
     // Alternate scratch buffers so neither the prior render nor a network packet is mutated.
     const buffers = [renderBuffer(), renderBuffer()]
     let next = 0
+    let lastAmmo: number | undefined
     const draw = (t: number) => {
-      const frame = interpolate(t, buffers[next])
-      if (frame) {
-        drawArena(ctx, current.current.room, frame, me.id, t, frames.focusTick)
+      const now = performance.now()
+      const view = interpolate(now, buffers[next])
+      if (view) {
+        const frame = prediction.draw(view, now)
+        const ammo = frame === view ? undefined : frame.tanks.find((tank) => tank.id === me.id)?.ammo
+        if (ammo !== lastAmmo) {
+          lastAmmo = ammo
+          setAmmo(ammo)
+        }
+        drawArena(
+          ctx,
+          current.current.room,
+          frame,
+          me.id,
+          t,
+          frames.focusTick,
+          frame === view ? undefined : prediction.fireTime,
+        )
         next = 1 - next
       }
       raf = requestAnimationFrame(draw)
@@ -161,9 +178,7 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
     // Keep listening through the results banner so the next countdown receives
     // held controls, including any releases that happened between rounds.
     if (blocked || finished) return
-    return drive(canvas.current!, controls, (input) => {
-      if (socket.connected && current.current.room.phase !== 'roundEnd') socket.emit('input', input)
-    })
+    return drive(canvas.current!, controls, sendInput)
   }, [controls, blocked, finished])
   useEffect(() => {
     if (countdown) tick(false)
@@ -309,7 +324,7 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
       <div className="matchBottom">
         <div className="ammo">
           {Array.from({ length: MAX_SHOTS }, (_, i) => (
-            <i key={i} className={i < (myTank?.ammo ?? 0) ? 'loaded' : ''} />
+            <i key={i} className={i < (predictedAmmo ?? myTank?.ammo ?? 0) ? 'loaded' : ''} />
           ))}
           {myTank?.power || ''}
         </div>

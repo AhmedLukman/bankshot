@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
 import { Simulation } from '../src/shared/simulation.js'
 import type { Frame } from '../src/shared/protocol.js'
-import { SnapshotEncoder, SnapshotDecoder } from '../src/shared/snapshots.js'
+import { SnapshotEncoder, SnapshotDecoder, withReceipt } from '../src/shared/snapshots.js'
 
 const seeds = [1, 2, 3, 4, 5]
 const seconds = 30
@@ -32,9 +32,10 @@ function encode(frames: Frame[], verify?: SnapshotDecoder) {
     bytes = 0
   for (const f of frames) {
     if (f.tick === 2 || f.tick % 300 === 0) last = prior = undefined
-    const packet = encoder.encode(f, last, prior)
+    // One recipient, including the fixed-width input receipt on the current client.
+    const packet = withReceipt(encoder.encode(f, last, prior), f.tick, 0)
     bytes += onWire(packet.length)
-    if (verify) assert.deepStrictEqual(verify.decode(packet), f)
+    if (verify) assert.deepStrictEqual(verify.decode(packet), { ...f, ack: f.tick, reload: 0 })
     prior = last
     last = f
   }

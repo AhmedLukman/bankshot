@@ -21,7 +21,7 @@ export function ControlPicker({ value, choose }: { value: Controls; choose: (v: 
   )
 }
 
-type Button = Exclude<keyof Input, 'aim'>
+type Button = Exclude<keyof Input, 'aim' | 'seq'>
 const bindings: Record<string, Button> = {
   KeyW: 'up',
   KeyS: 'down',
@@ -37,16 +37,21 @@ export function drive(canvas: HTMLCanvasElement, mode: Controls, sendInput: (inp
   let keys: Input = idle()
   const touches = new Map<number, Button>()
   let arenaPointer: number | undefined
-  let changed = false
+  let aimTimer: number | undefined
+  let lastAim = -Infinity
   let mouseFire = false,
     space = false
   const flush = () => {
+    if (aimTimer !== undefined) {
+      window.clearTimeout(aimTimer)
+      aimTimer = undefined
+    }
+    if (keys.aim) lastAim = performance.now()
     if (touches.size) {
       const combined = { ...keys }
       for (const button of touches.values()) combined[button] = true
       sendInput(combined)
     } else sendInput(keys)
-    changed = false
   }
   const stop = () => {
     keys = idle()
@@ -75,7 +80,6 @@ export function drive(canvas: HTMLCanvasElement, mode: Controls, sendInput: (inp
       x: ((e.clientX - rect.left) * WIDTH) / rect.width,
       y: ((e.clientY - rect.top) * HEIGHT) / rect.height,
     }
-    changed = true
   }
   const press = (e: PointerEvent) => {
     if (mode !== 'mouse') return
@@ -103,16 +107,18 @@ export function drive(canvas: HTMLCanvasElement, mode: Controls, sendInput: (inp
   }
   // Extra mouse buttons arrive as moves, but a drag started off-canvas is not a command.
   const move = (e: PointerEvent) => {
-    if (arenaPointer !== e.pointerId) {
-      if (arenaPointer === undefined && !e.buttons) point(e)
-      return
-    }
-    if (
-      mode === 'mouse' &&
-      (mouseFire !== !!(e.buttons & 1) || keys.up !== !!(e.buttons & 2) || keys.down !== !!(e.buttons & 4))
-    )
+    if (mode !== 'mouse' || touches.size) return
+    if (arenaPointer !== e.pointerId && (arenaPointer !== undefined || e.buttons)) return
+    if (mouseFire !== !!(e.buttons & 1) || keys.up !== !!(e.buttons & 2) || keys.down !== !!(e.buttons & 4))
       press(e)
-    else point(e)
+    else {
+      point(e)
+      // Send the first pointer motion right away. Coalesce subsequent moves
+      // at the simulation rate, without delaying button presses or releases.
+      const wait = 1000 / 60 - (performance.now() - lastAim)
+      if (wait <= 0) flush()
+      else if (aimTimer === undefined) aimTimer = window.setTimeout(flush, wait)
+    }
   }
   const touch = (e: PointerEvent) => {
     const target = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-drive]')
@@ -138,12 +144,8 @@ export function drive(canvas: HTMLCanvasElement, mode: Controls, sendInput: (inp
   const events = ['pointerdown', 'pointerup', 'pointercancel', 'lostpointercapture'] as const
   for (const name of events) window.addEventListener(name, touch)
   const heart = window.setInterval(flush, 240)
-  const timer = window.setInterval(() => {
-    if (changed) flush()
-  }, 32)
   return () => {
     window.clearInterval(heart)
-    window.clearInterval(timer)
     window.removeEventListener('blur', stop)
     document.removeEventListener('visibilitychange', stop)
     window.removeEventListener('keydown', key)

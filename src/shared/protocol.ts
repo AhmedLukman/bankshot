@@ -29,7 +29,15 @@ export type Member = Profile & {
   connected: boolean
   score: number
 }
-export type Input = { up: boolean; down: boolean; left: boolean; right: boolean; fire: boolean; aim?: Vec }
+export type Input = {
+  up: boolean
+  down: boolean
+  left: boolean
+  right: boolean
+  fire: boolean
+  aim?: Vec
+  seq?: number
+}
 export const idle = (): Input => ({ up: false, down: false, left: false, right: false, fire: false })
 export type Vec = { x: number; y: number }
 export type Wall = Vec & { w: number; h: number } // top-left corner
@@ -44,7 +52,15 @@ export type Tank = Vec & {
   ammo: number
 }
 export type Shot = Vec & { id: number; owner: string; vx: number; vy: number }
-export type Frame = { tick: number; tanks: Tank[]; shots: Shot[]; pickups: Pickup[] }
+export type Frame = {
+  tick: number
+  tanks: Tank[]
+  shots: Shot[]
+  pickups: Pickup[]
+  // Only present on the receiving player's prediction stream.
+  ack?: number
+  reload?: number
+}
 export type Phase = 'lobby' | 'countdown' | 'playing' | 'roundEnd' | 'finished'
 export type Room = {
   code: string

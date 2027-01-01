@@ -4,7 +4,7 @@ import { drive } from '../src/client/controls.js'
 import type { Input } from '../src/shared/protocol.js'
 
 function fakeWindow(t: TestContext) {
-  const target = Object.assign(new EventTarget(), { setInterval, clearInterval })
+  const target = Object.assign(new EventTarget(), { setInterval, clearInterval, setTimeout, clearTimeout })
   Object.assign(globalThis, { window: target, document: new EventTarget() })
   t.after(() => {
     Reflect.deleteProperty(globalThis, 'window')
@@ -98,4 +98,20 @@ test('touch controls take over mouse aim and preserve simultaneous inputs', (t) 
   assert.equal(sent.at(-1)?.up, false)
   pointer('pointerdown', 1)
   assert.ok(sent.at(-1)?.aim)
+})
+
+test('mouse aim starts immediately and queued motion cannot delay a button or outlive blur', async (t) => {
+  const { sent, pointer } = pointerSetup(t)
+  pointer('pointermove', 0)
+  assert.ok(sent[0].aim)
+  pointer('pointermove', 0)
+  pointer('pointerdown', 1)
+  assert.equal(sent.at(-1)?.fire, true)
+  pointer('pointermove', 1)
+  window.dispatchEvent(new Event('blur'))
+  const count = sent.length
+  await new Promise((resolve) => setTimeout(resolve, 45))
+  assert.equal(sent.length, count)
+  assert.equal(sent.at(-1)?.aim, undefined)
+  assert.equal(sent.at(-1)?.fire, false)
 })

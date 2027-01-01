@@ -738,6 +738,7 @@ export function drawArena(
   myId: string,
   time: number,
   focusTick: number,
+  localFireTime?: number,
 ): void {
   const scene = sceneFor(c, room, frame)
   const { members, alive } = scene
@@ -765,7 +766,8 @@ export function drawArena(
     const player = members.get(t.id)
     if (!player) continue
     if (room.mode === 'teams') teamMark(c, t, player, t.id === myId)
-    const recoil = Math.max(0, 1 - (time - (scene.recoil.get(t.id) ?? -Infinity)) / 120)
+    const firedAt = t.id === myId && localFireTime !== undefined ? localFireTime : scene.recoil.get(t.id)
+    const recoil = Math.min(1, Math.max(0, 1 - (time - (firedAt ?? -Infinity)) / 120))
     drawTank(c, t, player, time, scene.treads.get(t.id) ?? 0, recoil)
   }
   alive.length = living

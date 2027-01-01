@@ -3,7 +3,7 @@ import test from 'node:test'
 import { PacketType, type Packet } from 'socket.io-parser'
 import { idle, MAX_PLAYERS, MAX_SHOTS, type Frame, type Input, type Mode } from '../src/shared/protocol.js'
 import { Simulation } from '../src/shared/simulation.js'
-import { SnapshotDecoder, SnapshotEncoder } from '../src/shared/snapshots.js'
+import { SnapshotDecoder, SnapshotEncoder, withReceipt } from '../src/shared/snapshots.js'
 import { serverParser, streamOptions } from '../src/shared/wire.js'
 
 function arena(mode: Mode, respawn: boolean) {
@@ -128,6 +128,22 @@ test('a missing delta is rejected until a fresh keyframe restores the stream', (
   assert.deepEqual(decode.decode(encode.encode(f6, f4)), f6)
 })
 
+test('per-seat receipts add three bytes without changing shared snapshot bodies or history', () => {
+  const encoder = new SnapshotEncoder()
+  const decoder = new SnapshotDecoder()
+  const start = arena('ffa', true).frame()
+  const shared = encoder.encode(start)
+  const other = withReceipt(shared, 42, 17)
+  const local = withReceipt(shared, 65535, 0)
+  assert.equal(local.length, shared.length + 3)
+  assert.deepEqual(new SnapshotDecoder().decode(shared), start)
+  assert.deepEqual(new SnapshotDecoder().decode(other), { ...start, ack: 42, reload: 17 })
+  assert.deepEqual(decoder.decode(local), { ...start, ack: 65535, reload: 0 })
+  const next = { ...start, tick: 2 }
+  assert.deepEqual(decoder.decode(encoder.encode(next, start)), next)
+  assert.throws(() => decoder.decode(local.subarray(0, -1)))
+})
+
 test('one binary snapshot delivers a frame and ordinary lobby events still use text', () => {
   const encoder = new serverParser.Encoder()
   const decoder = new streamOptions.parser.Decoder()
@@ -175,7 +191,24 @@ test('every keyboard combination takes one byte, or 17 bytes with exact mouse co
       assert.deepEqual(received.shift(), packet)
     }
   }
-  for (const raw of [new Uint8Array(2), Uint8Array.of(32)]) {
+  for (const raw of [new Uint8Array(2), Uint8Array.of(32), new Uint8Array(3), Uint8Array.of(64)]) {
     assert.throws(() => decoder.add(raw), /Invalid control packet/)
+  }
+})
+
+test('sequenced controls preserve exact aim and use two extra bytes', () => {
+  const encoder = new streamOptions.parser.Encoder()
+  const decoder = new serverParser.Decoder()
+  const received: Packet[] = []
+  decoder.on('decoded', (packet) => received.push(packet))
+  for (const seq of [0, 1, 128, 256, 65535]) {
+    const input = { ...idle(), seq, fire: true, up: true }
+    for (const keys of [input, { ...input, aim: { x: -0, y: Math.PI } }]) {
+      const packet = { type: PacketType.EVENT, nsp: '/', data: ['input', keys] }
+      const [raw] = encoder.encode(packet)
+      assert.equal(raw.length, keys.aim ? 19 : 3)
+      decoder.add(Buffer.concat([Buffer.of(255), raw]).subarray(1))
+      assert.deepEqual(received.shift(), packet)
+    }
   }
 })

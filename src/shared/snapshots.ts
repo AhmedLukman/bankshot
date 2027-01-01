@@ -2,12 +2,13 @@ import type { Frame, Pickup, Power, Shot, Tank } from './protocol.js'
 
 // Snapshots carry exact JS numbers. A prediction is a compression shortcut only:
 // if the server's actual value differs by even one bit, send the original double.
-// Neither side extrapolates a future frame. Arrival rate and rendering stay unchanged.
+// Decoding stays exact. The local player's visual prediction is a separate pass.
 export const STREAM = 1
 const powers: (Power | null)[] = [null, 'shield', 'spread', 'speed']
 const BASE = 1,
   HISTORY = 2,
-  PICKUPS = 4
+  PICKUPS = 4,
+  RECEIPT = 8
 const SAME = 0,
   LINEAR = 1,
   RAW = 2,
@@ -259,6 +260,19 @@ export class SnapshotEncoder {
   }
 }
 
+// The frame body is encoded once per history depth. Never edit the shared
+// packet, even after emit, since Socket.IO may still be writing it.
+export function withReceipt(packet: Uint8Array, ack: number, reload: number) {
+  const length = packet.byteLength
+  const result = new Uint8Array(length + 3)
+  result.set(packet)
+  result[2] |= RECEIPT
+  result[length] = ack
+  result[length + 1] = ack >>> 8
+  result[length + 2] = reload
+  return result
+}
+
 export class SnapshotDecoder {
   private last?: Frame
   private prior?: Frame
@@ -283,8 +297,13 @@ export class SnapshotDecoder {
       const n = r.u8()
       for (let i = 0; i < n; i++) pickups.push({ id: r.u16(), kind: powers[r.u8()]!, x: r.u16(), y: r.u16() })
     } else pickups = last!.pickups
+    const frame: Frame = { tick, tanks, shots, pickups }
+    if (flags & RECEIPT) {
+      frame.ack = r.u16()
+      frame.reload = r.u8()
+    }
     if (r.pos !== bytes.byteLength) throw Error('Unexpected snapshot size')
     this.prior = last
-    return (this.last = { tick, tanks, shots, pickups })
+    return (this.last = frame)
   }
 }

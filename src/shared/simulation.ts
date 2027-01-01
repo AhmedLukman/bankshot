@@ -22,14 +22,16 @@ const COLS = 12,
 const CW = WIDTH / COLS,
   CH = HEIGHT / ROWS,
   WALL = 12
-const HZ = 60,
-  DRIVE = 184.8,
-  TURN = 3.95,
+export const HZ = 60,
   SHELL = 330,
   SHELL_LIFETIME = HZ * 4,
+  PLAYER_RELOAD = 17
+const DRIVE = 184.8,
+  TURN = 3.95,
   PICKUP_RADIUS = 13
 const POWERS: Power[] = ['shield', 'spread', 'speed']
-type Projectile = Shot & { born: number; armed: boolean; team?: Team }
+type MovingShot = Shot & { armed: boolean }
+type Projectile = MovingShot & { born: number; team?: Team }
 type Driver = {
   tank: Tank
   bot: boolean
@@ -55,7 +57,7 @@ const centers: Vec[] = Array.from({ length: CELLS }, (_, i) => ({
   x: ((i % COLS) + 0.5) * CW,
   y: (Math.floor(i / COLS) + 0.5) * CH,
 }))
-const idleInput = idle()
+const idleInput = /* @__PURE__ */ idle()
 const cell = (p: Vec) => Math.floor(p.x / CW) + COLS * Math.floor(p.y / CH)
 const dist = (a: Vec, b: Vec) => Math.hypot(a.x - b.x, a.y - b.y)
 const bearing = (from: Vec, to: Vec) => Math.atan2(to.y - from.y, to.x - from.x)
@@ -134,7 +136,7 @@ function visible(a: Vec, b: Vec, walls: Wall[], padding: number) {
 
 // Preserve wall order and keep a second radius of margin for corrections at
 // corners. Refresh when the public wall list changes, e.g. for a custom arena.
-class CollisionWalls {
+export class CollisionWalls {
   private cells: Wall[][] = []
   private snapshot: Wall[] = []
 
@@ -165,8 +167,10 @@ class CollisionWalls {
   }
 }
 
-function resolveWalls(body: Vec, radius: number, walls: CollisionWalls, shot?: Projectile) {
-  for (const w of walls.near(body)) {
+export function resolveWalls(body: Vec, radius: number, walls: CollisionWalls, shot?: MovingShot) {
+  const nearby = walls.near(body)
+  for (let i = 0; i < nearby.length; i++) {
+    const w = nearby[i]
     if (
       body.x <= w.x - radius ||
       body.x >= w.x + w.w + radius ||
@@ -192,6 +196,37 @@ function resolveWalls(body: Vec, radius: number, walls: CollisionWalls, shot?: P
   }
 }
 
+const single = [0] as const
+const spread = [0, -0.27, 0.27] as const
+export function volley(tank: Tank): readonly number[] {
+  return tank.power === 'spread' && tank.ammo >= 3 ? spread : single
+}
+
+function substeps(travel: number) {
+  const steps = Math.ceil(travel / (SHOT_RADIUS * 0.65))
+  return { steps, scale: travel / (SHELL * steps) }
+}
+const muzzle = substeps(SHELL / HZ + (RADIUS + SHOT_RADIUS))
+const flight = substeps(SHELL / HZ)
+
+// Trace the muzzle from the center too, so firing into a wall never skips it.
+// The server checks for a hit after every substep, including ricochets.
+export function projectileStep<T extends MovingShot>(
+  shot: T,
+  walls: CollisionWalls,
+  first: boolean,
+  onStep?: (shot: T) => boolean,
+): boolean {
+  const { steps, scale } = first ? muzzle : flight
+  for (let i = 0; i < steps; i++) {
+    shot.x += shot.vx * scale
+    shot.y += shot.vy * scale
+    resolveWalls(shot, SHOT_RADIUS, walls, shot)
+    if (onStep?.(shot)) return false
+  }
+  return true
+}
+
 // Each cell reuses its BFS tree. Discovery order breaks distance ties just as
 // a search stopping at the first occupied cell does.
 type Routes = { prev: Int16Array; order: Uint8Array }
@@ -213,7 +248,7 @@ function routesFrom(origin: number, neighbors: number[][]): Routes {
 
 // A shared movement model keeps evasive maneuvers subject to wall collisions,
 // turn speed and reverse thrust, even when the Beast previews a route.
-function move(t: Tank, input: Input, walls: CollisionWalls) {
+export function move(t: Tank, input: Input, walls: CollisionWalls) {
   let throttle = Number(input.up) - Number(input.down)
   const turnLimit = TURN / HZ
   if (input.aim) {
@@ -360,6 +395,7 @@ export class Simulation {
   private readonly active: Driver[] = []
   private readonly commands: Input[] = []
   private shots: Projectile[] = []
+  private kills: string[] = []
   private pickups: Pickup[] = []
   private tick = 0
   private serial = 0
@@ -453,6 +489,13 @@ export class Simulation {
 
   get currentTick(): number {
     return this.tick
+  }
+
+  remainingReload(id: string): number {
+    for (const driver of this.drivers) {
+      if (driver.tank.id === id) return Math.max(0, driver.reload - this.tick)
+    }
+    return 0
   }
 
   // Live view for synchronous scoring. Use frame() to retain an independent snapshot.
@@ -605,8 +648,7 @@ export class Simulation {
     const { tank } = driver
     if (driver.reload > this.tick || !tank.ammo) return
     if (tank.protected) tank.protected = false
-    const fan = tank.power === 'spread' && tank.ammo >= 3
-    for (const delta of fan ? [0, -0.27, 0.27] : [0]) {
+    for (const delta of volley(tank)) {
       const angle = tank.angle + delta
       this.shots.push({
         x: tank.x,
@@ -623,40 +665,37 @@ export class Simulation {
     }
     const botCooldown = this.beast && driver.team === 0 ? 26 : 52
     driver.reload =
-      this.tick + (driver === this.beast ? 19 : driver.bot ? botCooldown + Math.floor(this.random() * 30) : 17)
+      this.tick +
+      (driver === this.beast ? 19 : driver.bot ? botCooldown + Math.floor(this.random() * 30) : PLAYER_RELOAD)
   }
 
-  private advance(shot: Projectile, kills: string[]) {
-    const age = this.tick - shot.born
-    if (age >= SHELL_LIFETIME) return false
-    // Trace the muzzle from the center too, so firing into a wall never skips it.
-    const travel = SHELL / HZ + (age === 0 ? RADIUS + SHOT_RADIUS : 0)
-    const steps = Math.ceil(travel / (SHOT_RADIUS * 0.65))
-    const scale = travel / (SHELL * steps)
-    for (let i = 0; i < steps; i++) {
-      shot.x += shot.vx * scale
-      shot.y += shot.vy * scale
-      resolveWalls(shot, SHOT_RADIUS, this.collisionWalls, shot)
-      for (const driver of this.active) {
-        const { tank } = driver
-        const dx = shot.x - tank.x,
-          dy = shot.y - tank.y
-        if (dx * dx + dy * dy > (RADIUS + SHOT_RADIUS) ** 2) continue
-        const self = shot.owner === tank.id
-        if (!tank.alive || (self && !shot.armed)) continue
-        if (!self && shot.team !== undefined && shot.team === driver.team) continue
-        if (tank.protected) return false
-        if (tank.power === 'shield') tank.power = null
-        else {
-          tank.alive = false
-          tank.power = null
-          driver.respawn = this.tick + 2 * HZ
-          if (!self) kills.push(shot.owner)
-        }
-        return false
+  // Reuse this callback across all shots and ticks in an arena.
+  private readonly hitTank = (shot: Projectile) => {
+    for (let i = 0; i < this.active.length; i++) {
+      const driver = this.active[i]
+      const { tank } = driver
+      const dx = shot.x - tank.x,
+        dy = shot.y - tank.y
+      if (dx * dx + dy * dy > (RADIUS + SHOT_RADIUS) ** 2) continue
+      const self = shot.owner === tank.id
+      if (!tank.alive || (self && !shot.armed)) continue
+      if (!self && shot.team !== undefined && shot.team === driver.team) continue
+      if (tank.protected) return true
+      if (tank.power === 'shield') tank.power = null
+      else {
+        tank.alive = false
+        tank.power = null
+        driver.respawn = this.tick + 2 * HZ
+        if (!self) this.kills.push(shot.owner)
       }
+      return true
     }
-    return true
+    return false
+  }
+
+  private advance(shot: Projectile) {
+    const age = this.tick - shot.born
+    return age < SHELL_LIFETIME && projectileStep(shot, this.collisionWalls, age === 0, this.hitTank)
   }
 
   private respawnTanks() {
@@ -673,7 +712,7 @@ export class Simulation {
   step(inputs: Map<string, Input>): string[] {
     this.tick++
     this.collisionWalls.sync(this.walls)
-    const kills: string[] = []
+    this.kills = []
     if (this.respawn) this.respawnTanks()
     if (this.tick % (HZ * 5) === 0 && this.pickups.length < 4) this.drop()
     const { active, commands } = this
@@ -748,7 +787,7 @@ export class Simulation {
     }
     let survivors = 0
     for (const shot of this.shots) {
-      if (this.advance(shot, kills)) this.shots[survivors++] = shot
+      if (this.advance(shot)) this.shots[survivors++] = shot
       else {
         for (const tank of this.tanks) {
           if (tank.id !== shot.owner) continue
@@ -758,6 +797,6 @@ export class Simulation {
       }
     }
     this.shots.length = survivors
-    return kills
+    return this.kills
   }
 }

@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from 'react'
 import { io, type Socket } from 'socket.io-client'
-import type { Room, Session, Frame, ToClient, ToServer, Reply, Ack } from '../shared/protocol.js'
+import type { Room, Session, Frame, Input, ToClient, ToServer, Reply, Ack } from '../shared/protocol.js'
 import { clientOptions } from '../shared/wire.js'
 import { nextFocusTick } from './markers.js'
-import { playFrame } from './sound.js'
+import { playFrame, playLocalFire } from './sound.js'
+import { Prediction } from './prediction.js'
 
 type State = {
   session?: Session
@@ -57,10 +58,26 @@ export const frames: { latest?: Frame; previous?: Frame; time: number; focusTick
   time: 0,
   focusTick: 0,
 }
-export const socket: Socket<ToClient, ToServer> = io({ ...clientOptions, autoConnect: false })
+export const socket: Socket<ToClient, ToServer> = io({
+  ...clientOptions,
+  auth: { ...clientOptions.auth, prediction: true },
+  autoConnect: false,
+})
+export const prediction = new Prediction(playLocalFire)
+
+export function sendInput(input: Input) {
+  const phase = state.room?.phase
+  if (!socket.connected || (phase !== 'playing' && phase !== 'countdown')) return
+  const command =
+    frames.latest?.ack === undefined
+      ? input
+      : prediction.command(input, performance.now(), phase === 'countdown')
+  socket.emit('input', command)
+}
 let leaving: Session | undefined
 let latencyTimer: ReturnType<typeof setInterval> | undefined
 function sessionChanged(session?: Session) {
+  prediction.reset()
   leaving = undefined
   set({ session, room: undefined })
   try {
@@ -74,8 +91,11 @@ function sessionChanged(session?: Session) {
 function latency() {
   if (!socket.connected) return
   const time = Date.now()
-  socket.timeout(3500).volatile.emit('pingTime', (err, now) => {
-    if (err) return
+  const transport = socket.io.engine.transport
+  // A volatile ping can disappear while Engine.IO is upgrading. We need a
+  // real RTT sample before the player starts driving, including on reconnect.
+  socket.timeout(3500).emit('pingTime', (err, now) => {
+    if (err || !socket.connected || socket.io.engine.transport !== transport) return
     const ping = Date.now() - time
     if (ping < 3000) set({ ping, offset: now - time - ping / 2 })
   })
@@ -84,11 +104,13 @@ function latency() {
 socket.on('connect', async () => {
   set({ connected: true })
   latency()
+  socket.io.engine.once('upgrade', latency)
   latencyTimer = setInterval(latency, 5000)
   const session = state.session
   if (session && (await send('resume', session)) && leaving === session) await send('leave')
 })
 socket.on('disconnect', () => {
+  prediction.reset()
   clearInterval(latencyTimer)
   // Socket.IO flushes buffered packets before the next connect event. Commands
   // from the previous seat must never run before resume on the new connection.
@@ -101,9 +123,18 @@ socket.on('removed', (reason) => {
 })
 socket.on('room', (room) => {
   if (room.code !== state.session?.code) return
-  if (room.phase === 'lobby' || room.round !== state.room?.round) {
+  if (
+    room.phase === 'lobby' ||
+    (room.phase === 'countdown' && state.room?.phase !== 'countdown') ||
+    room.round !== state.room?.round
+  ) {
     frames.latest = frames.previous = undefined
+    prediction.reset()
   }
+  if (room.phase === 'playing' && state.room?.phase === 'countdown' && frames.latest) {
+    prediction.receive(frames.latest, state.session.id, room, performance.now(), state.ping)
+  }
+  if (room.phase === 'finished' || room.phase === 'roundEnd') prediction.reset()
   set({ room })
 })
 socket.on('score', (scores, points) => {
@@ -118,6 +149,7 @@ socket.on('frame', (frame) => {
   frames.previous = frames.latest && frames.latest.tick < frame.tick ? frames.latest : undefined
   frames.latest = frame
   frames.time = performance.now()
+  prediction.receive(frame, state.session.id, state.room, frames.time, state.ping)
   if (!document.hidden) playFrame(frames.previous, frame, state.session.id)
 })
 

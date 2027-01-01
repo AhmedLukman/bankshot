@@ -139,6 +139,11 @@ export function victory(): void {
 const cooldown: Partial<Record<Effect, number>> = {}
 let quietUntil = 0
 
+export function playLocalFire() {
+  if (audio) quietUntil = audio.context.currentTime + 0.1
+  play('fire', 1, 0, 0.94 + Math.random() * 0.12)
+}
+
 export function playFrame(previous: Frame | undefined, current: Frame, myId: string): void {
   if (!previous || current.tick <= previous.tick || current.tick - previous.tick > 12) return
   if (muted || !audio || audio.context.state !== 'running' || document.hidden) return
@@ -172,8 +177,10 @@ export function playFrame(previous: Frame | undefined, current: Frame, myId: str
   for (const shot of current.shots) {
     while (j < previous.shots.length && previous.shots[j].id < shot.id) j++
     const before = previous.shots[j]
-    if (before?.id !== shot.id) cue('fire', shot, shot.owner === myId, 2)
-    else if (
+    if (before?.id !== shot.id) {
+      // The local muzzle flash and sound already ran on the input timeline.
+      if (shot.owner !== myId || current.ack === undefined) cue('fire', shot, shot.owner === myId, 2)
+    } else if (
       (before.vx !== shot.vx || before.vy !== shot.vy) &&
       Math.hypot(before.vx - shot.vx, before.vy - shot.vy) > 3
     ) {

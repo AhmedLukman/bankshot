@@ -37,7 +37,7 @@ try {
   let code
   for (let i = 0; i < count; i++) {
     const socket = io(url, {
-      ...(i === 1 ? {} : streamOptions),
+      ...(i === 1 ? {} : { ...streamOptions, auth: { ...streamOptions.auth, prediction: true } }),
       transports: ['websocket'],
       forceNew: true,
       reconnection: false,
@@ -70,6 +70,7 @@ try {
       const aim =
         i % 3 === 0 ? { x: 600 + 480 * Math.sin(i + k / 10), y: 360 + 280 * Math.cos(i - k / 8) } : undefined
       players[i].emit('input', {
+        seq: i === 1 ? undefined : k + 1,
         up: phase >= 3,
         down: phase < 3,
         left: phase >= 12,
@@ -89,8 +90,10 @@ try {
   let common = 0
   for (const [tick, f] of after.frames) {
     if (!before.frames.has(tick)) continue
-    // JSON, the previous protocol, normalizes signed zero.
-    assert.deepEqual(JSON.parse(JSON.stringify(f)), before.frames.get(tick))
+    // Per-seat confirmation data isn't part of the public world state.
+    const { ack, reload, ...world } = f
+    assert.ok(Number.isInteger(ack) && Number.isInteger(reload))
+    assert.deepEqual(JSON.parse(JSON.stringify(world)), before.frames.get(tick))
     common++
   }
   assert.ok(common > seconds * 20)

@@ -16,7 +16,7 @@ import {
   type ToServer,
 } from '../shared/protocol.js'
 import { Simulation } from '../shared/simulation.js'
-import { SnapshotEncoder, STREAM } from '../shared/snapshots.js'
+import { SnapshotEncoder, STREAM, withReceipt } from '../shared/snapshots.js'
 
 type GameSocket = Socket<ToServer, ToClient>
 type GameServer = Server<ToServer, ToClient>
@@ -31,6 +31,7 @@ type Guest = {
   lastInput: number
   stream: boolean
   history: number
+  ack?: number
 }
 type Timing = {
   countdownMs: number
@@ -128,11 +129,16 @@ class Match {
     this.io.to(this.state.code).emit('room', this.state)
   }
 
+  private forPlayer(guest: Guest, packet: Uint8Array) {
+    if (guest.ack === undefined) return packet
+    return withReceipt(packet, guest.ack, this.sim!.remainingReload(guest.player.id))
+  }
+
   sync(guest: Guest) {
     guest.history = 0
     if (!this.sim || !guest.socket) return
     const frame = this.sim.frame()
-    if (guest.stream) guest.socket.emit('snapshot', this.encoder.encode(frame))
+    if (guest.stream) guest.socket.emit('snapshot', this.forPlayer(guest, this.encoder.encode(frame)))
     else guest.socket.emit('frame', frame)
   }
 
@@ -159,7 +165,7 @@ class Match {
         depth >= 1 ? this.lastFrame : undefined,
         depth >= 2 ? this.priorFrame : undefined,
       ))
-      socket.emit('snapshot', packet)
+      socket.emit('snapshot', this.forPlayer(guest, packet))
       guest.history = Math.min(depth + 1, 2)
     }
     this.priorFrame = reset ? undefined : this.lastFrame
@@ -227,6 +233,7 @@ class Match {
   keys(guest: Guest, raw: Input) {
     if (!raw || (this.state.phase !== 'playing' && this.state.phase !== 'countdown')) return
     const id = guest.player.id
+    const seq = raw.seq
     guest.lastInput = performance.now()
     // During countdown only held controls carry into play. Once playing, keep
     // a tap even if both edges arrive within the same simulation tick.
@@ -237,6 +244,7 @@ class Match {
       left: raw.left === true,
       right: raw.right === true,
       fire: raw.fire === true,
+      seq: seq !== undefined && Number.isInteger(seq) && seq >= 0 && seq <= 65535 ? seq : undefined,
       aim:
         raw.aim && Number.isFinite(raw.aim.x) && Number.isFinite(raw.aim.y)
           ? { x: raw.aim.x, y: raw.aim.y }
@@ -286,6 +294,7 @@ class Match {
     const state = this.state
     this.inputs.clear()
     this.taps.clear()
+    for (const guest of this.guests.values()) if (guest.ack !== undefined) guest.ack = 0
     const roster: ConstructorParameters<typeof Simulation>[0] = state.players.map(({ id, bot, team }) =>
       state.mode === 'ffa' ? { id, bot } : { id, bot, team },
     )
@@ -339,6 +348,11 @@ class Match {
         this.taps.clear()
       }
       const kills = sim.step(keys)
+      // Countdown and roster changes can broadcast a frame between an input
+      // arriving and the tick that actually consumes it. Only acknowledge here.
+      for (const guest of this.guests.values()) {
+        if (guest.ack !== undefined) guest.ack = keys.get(guest.player.id)?.seq ?? guest.ack
+      }
       const ended =
         state.respawn && state.mode !== 'beast'
           ? this.deathmatchScore(kills, sim.currentTick)
@@ -453,6 +467,7 @@ export function attachRooms(io: GameServer, options: Partial<Timing> = {}) {
     room.resetKeys(player.id)
     guest.socket = socket
     guest.stream = socket.handshake.auth?.stream === STREAM
+    guest.ack = guest.stream && socket.handshake.auth?.prediction === true ? 0 : undefined
     active.set(socket, guest)
     player.connected = true
     socket.join(code)

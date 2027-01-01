@@ -22,7 +22,11 @@ const session = (reply: Reply) => {
 }
 
 // Each client has a separate websocket and receives only public snapshots.
-async function createClients(t: TestContext, count: number, options: Parameters<typeof attachRooms>[1] = {}) {
+async function createClients(
+  t: TestContext,
+  count: number,
+  { predicting = 0, ...options }: Parameters<typeof attachRooms>[1] & { predicting?: number } = {},
+) {
   const http = createServer()
   const io = new Server<ToServer, ToClient>(http, { parser: serverParser })
   const cleanup = attachRooms(io, { countdownMs: 25, roundEndMs: 25, ...options })
@@ -37,9 +41,10 @@ async function createClients(t: TestContext, count: number, options: Parameters<
   assert.ok(address && typeof address !== 'string')
   const url = 'http://127.0.0.1:' + address.port
   return Promise.all(
-    Array.from({ length: count }, async () => {
+    Array.from({ length: count }, async (_, index) => {
       const socket: Socket<ToClient, ToServer> = dial(url, {
         ...clientOptions,
+        auth: index < predicting ? { ...clientOptions.auth, prediction: true } : clientOptions.auth,
         transports: ['websocket'],
         forceNew: true,
         reconnection: false,
@@ -222,8 +227,44 @@ for (const decisive of [false, true]) {
   )
 }
 
+test('prediction receipts are per player and only acknowledge simulated commands', async (t) => {
+  const [host, guest, old] = await createClients(t, 3, { predicting: 2, countdownMs: 500 })
+  const seat = session(await host.send('create', tank))
+  session(await guest.send('join', seat.code, tank))
+  session(await old.send('join', seat.code, tank))
+  const frames: Frame[] = []
+  guest.socket.on('frame', (frame) => frames.push(frame))
+  await host.send('respawn', true)
+  await host.send('start')
+  await t.waitFor(() => assert.equal(old.frame?.tick, 0))
+  assert.ok(!('ack' in old.frame) && !('reload' in old.frame))
+  host.socket.emit('input', { ...idle(), seq: 65535, left: true })
+  guest.socket.emit('input', { ...idle(), seq: 1123, fire: true })
+  await Promise.all([host.send('pingTime'), guest.send('pingTime')])
+  // A forced roster snapshot during countdown must not confirm pending inputs.
+  await old.send('leave')
+  await t.waitFor(() => assert.ok(frames.some((f) => f.tanks.length === 2 && f.tick === 0 && f.ack === 0)))
+  await t.waitFor(() => assert.ok(guest.frame.ack === 1123 && host.frame.ack === 65535))
+  const first = frames.find((f) => f.ack === 1123)!
+  assert.equal(first.tick, 2)
+  assert.equal(first.reload, 16)
+  assert.equal(host.frame.reload, 0)
+  host.socket.emit('input', { ...idle(), seq: 1, fire: true })
+  host.socket.emit('input', { ...idle(), seq: 2 })
+  await t.waitFor(() => assert.equal(host.frame.ack, 2))
+  assert.ok(host.frame.reload! > 0)
+  assert.equal(guest.frame.ack, 1123)
+  session(await host.send('resume', seat))
+  await t.waitFor(() => assert.equal(host.frame.ack, 0))
+  await host.send('lobby')
+  await host.send('start')
+  await t.waitFor(() => assert.equal(guest.frame.tick, 0))
+  assert.equal(guest.frame.ack, 0)
+  assert.equal(guest.frame.reload, 0)
+})
+
 test('one slow connection can miss updates and recover without stalling anyone else', async (t) => {
-  const [host, guest] = await createClients(t, 2)
+  const [host, guest] = await createClients(t, 2, { predicting: 2 })
   const { code } = session(await host.send('create', tank))
   session(await guest.send('join', code, tank))
   await host.send('start')
@@ -232,7 +273,11 @@ test('one slow connection can miss updates and recover without stalling anyone e
   const start = host.frame.tick
   guest.transport.writable = false
   try {
+    host.socket.emit('input', { ...idle(), up: true, left: true, seq: 7 })
+    guest.socket.emit('input', { ...idle(), seq: 7 })
     await t.waitFor(() => assert.ok(host.frame.tick >= start + 10))
+    assert.equal(host.frame.ack, 7)
+    assert.equal(guest.frame.ack, 0)
     assert.ok(guest.frame.tick < host.frame.tick - 2)
   } finally {
     guest.transport.writable = true
@@ -243,6 +288,7 @@ test('one slow connection can miss updates and recover without stalling anyone e
   const recovered = new Map<number, Frame>()
   guest.socket.on('frame', (f) => recovered.set(f.tick, f))
   await t.waitFor(() => assert.ok(guest.frame.tick >= resumeAt + 10))
+  assert.equal(guest.frame.ack, 7)
   const shared = [...recovered.keys()].filter((tick) => normal.has(tick))
   assert.ok(shared.length >= 3)
   for (const tick of shared) assert.deepEqual(recovered.get(tick), normal.get(tick))

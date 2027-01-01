@@ -1,6 +1,6 @@
 # Bankshot performance measurements
 
-The repeatable snapshot traffic section reflects the latest gameplay settings. The live match, simulation comparison, and browser measurements document the original optimization run. Gameplay and art have changed since that run.
+The repeatable snapshot traffic and local controls sections reflect the latest gameplay settings. The sustained fire, simulation comparison and browser workload sections document the original optimization run. Gameplay and art have changed since that run.
 
 ## Ten players under sustained fire
 
@@ -16,13 +16,29 @@ Each row uses five 30-second Free for All replays with respawns and seeds 1 thro
 
 | Players | Before, MB/h per room | After, MB/h per room | Reduction |
 | ---: | ---: | ---: | ---: |
-| 2 | 119.53 | 4.45 | 96.28% |
-| 5 | 579.73 | 20.98 | 96.38% |
-| 10 | 2,305.38 | 72.92 | 96.84% |
+| 2 | 119.53 | 5.10 | 95.74% |
+| 5 | 579.73 | 22.60 | 96.10% |
+| 10 | 2,305.38 | 76.16 | 96.70% |
 
-The replay and sustained-fire test have different firing patterns and count different messages. Two independent replays produced identical byte counts. With ten players, the mean snapshot shrank from 2,134.61 to 67.52 bytes per recipient. The two runs recorded median encoding times of 9.32 and 9.44 microseconds for JSON and 1.55 and 1.62 microseconds for binary. Each median covers seven timed passes after two warmups.
+The replay and sustained-fire test have different firing patterns and count different messages. Two independent replays produced identical byte counts. With ten players, the mean snapshot shrank from 2,134.61 to 70.52 bytes per recipient. The two runs recorded median encoding times of 9.71 and 9.37 microseconds for JSON and 1.81 microseconds for binary. Each median covers seven timed passes after two warmups.
 
-The server sends changed fields, reuses a packet across players who have the same history and sends scores separately from the room layout. Both endpoints use exactly the same arithmetic for predictable motion. Any difference uses the original 64-bit value. Clients receive full snapshots every five seconds, on round boundaries and after skipped updates. Keyboard commands take one payload byte. Mouse commands take 17 bytes including two full-precision coordinates.
+The server sends changed fields, reuses the snapshot body across players who have the same history and sends scores separately from the room layout. Both endpoints use exactly the same arithmetic for predictable motion. Any difference uses the original 64-bit value. Clients receive full snapshots every five seconds, on round boundaries and after skipped updates.
+
+## Local controls
+
+I measured the time from a keydown event to the first canvas draw showing the change in headless Chrome. Each build played eight two-player matches with a proxy adding 120 ms of delay in each direction. Median round trips were 254.9 ms before and 260.7 ms after. The measurements exclude monitor refresh and do not measure server confirmation.
+
+| Action | Original median | With prediction |
+| --- | ---: | ---: |
+| Move | 276.3 ms | 5.8 ms |
+| Turn | 281.1 ms | 5.4 ms |
+| Fire | 274.4 ms | 6.9 ms |
+
+All 24 inputs in the updated build appeared on the first draw after the keypress. Actual timings depend on the device, frame rate and connection.
+
+The browser immediately previews your tank and shots. It uses the same movement, reload, wall and ricochet rules as the server. On each update it replays pending controls, smooths small position corrections and leaves other players on the normal interpolation timeline. It limits prediction to 24 ticks (400 ms) during stalls. The server decides hits, eliminations, pickups and scores.
+
+The numbers above include three extra bytes per snapshot for the last processed input number and remaining reload time. In the ten-player replay this adds 3.24 MB per room-hour. Input numbers add two bytes per command, bringing keyboard and touch payloads to three bytes and mouse commands with aim coordinates to 19 bytes.
 
 ## Simulation
 

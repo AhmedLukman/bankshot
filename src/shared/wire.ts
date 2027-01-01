@@ -25,17 +25,27 @@ class ClientDecoder extends Decoder {
   }
 }
 
+const SEQUENCE = 32
+
 class ClientEncoder extends Encoder {
   override encode(packet: Packet) {
     if (packet.type !== PacketType.EVENT || packet.data[0] !== 'input') return super.encode(packet)
-    const { up, down, left, right, fire, aim }: Input = packet.data[1]
+    const { up, down, left, right, fire, aim, seq }: Input = packet.data[1]
     const flags = (up ? 1 : 0) | (down ? 2 : 0) | (left ? 4 : 0) | (right ? 8 : 0) | (fire ? 16 : 0)
-    if (!aim) return [Uint8Array.of(flags)]
-    const view = new DataView(new ArrayBuffer(17))
-    view.setUint8(0, flags)
-    view.setFloat64(1, aim.x, true)
-    view.setFloat64(9, aim.y, true)
-    return [new Uint8Array(view.buffer)]
+    const size = aim ? 17 : 1
+    const raw = new Uint8Array(size + (seq === undefined ? 0 : 2))
+    raw[0] = flags
+    if (aim) {
+      const view = new DataView(raw.buffer)
+      view.setFloat64(1, aim.x, true)
+      view.setFloat64(9, aim.y, true)
+    }
+    if (seq !== undefined) {
+      raw[0] |= SEQUENCE
+      raw[size] = seq
+      raw[size + 1] = seq >>> 8
+    }
+    return [raw]
   }
 }
 
@@ -43,8 +53,9 @@ class ServerDecoder extends Decoder {
   override add(data: string | ArrayBuffer | Uint8Array) {
     if (typeof data === 'string') return super.add(data)
     const raw = bytes(data)
-    if ((raw.length !== 1 && raw.length !== 17) || raw[0] > 31) throw Error('Invalid control packet')
     const bits = raw[0]
+    const size = raw.length - (bits & SEQUENCE ? 2 : 0)
+    if ((size !== 1 && size !== 17) || bits > 63) throw Error('Invalid control packet')
     const input: Input = {
       up: !!(bits & 1),
       down: !!(bits & 2),
@@ -52,10 +63,11 @@ class ServerDecoder extends Decoder {
       right: !!(bits & 8),
       fire: !!(bits & 16),
     }
-    if (raw.length === 17) {
+    if (size === 17) {
       const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
       input.aim = { x: view.getFloat64(1, true), y: view.getFloat64(9, true) }
     }
+    if (bits & SEQUENCE) input.seq = raw[size] | (raw[size + 1] << 8)
     this.emitReserved('decoded', { type: PacketType.EVENT, nsp: '/', data: ['input', input] })
   }
 }
