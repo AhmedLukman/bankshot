@@ -791,7 +791,7 @@ export function App() {
           <div className="status">
             {connected ? (
               <>
-                <Signal /> {ping} ms
+                <Signal /> {ping ?? '—'} ms
               </>
             ) : (
               <>
@@ -808,6 +808,7 @@ export function App() {
           room={room}
           me={me}
           offset={offset}
+          ping={ping}
           menu={() => show('menu')}
           blocked={!!modal}
         />

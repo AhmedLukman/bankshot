@@ -6,8 +6,10 @@ import {
   ArrowUp,
   Crosshair,
   Menu,
+  Monitor,
   RotateCcw,
   Shield,
+  Signal,
   Timer,
   Trophy,
 } from 'lucide-react'
@@ -15,12 +17,21 @@ import { COLORS, HEIGHT, MAX_SHOTS, WIDTH, type Frame, type Member, type Room } 
 import { drive, type Controls } from './controls.js'
 import { frames, prediction, send, sendInput } from './network.js'
 import { drawArena } from './arena.js'
+import { FrameRate } from './frameRate.js'
 import { countdownPosition } from './markers.js'
 import { ShotKey } from './ShotKey.js'
 import { tick, victory } from './sound.js'
 import './match.css'
 
-type Props = { room: Room; me: Member; offset: number; menu: () => void; blocked: boolean; controls: Controls }
+type Props = {
+  room: Room
+  me: Member
+  offset: number
+  ping?: number
+  menu: () => void
+  blocked: boolean
+  controls: Controls
+}
 
 function renderBuffer(): Frame {
   return { tick: 0, tanks: [], shots: [], pickups: [] }
@@ -90,7 +101,7 @@ function winner(room: Room) {
 const format = (n: number) => Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0')
 const teamName = (p: Member) => (p.team ? 'Red' : 'Blue')
 
-export function Match({ room, me, offset, menu, blocked, controls }: Props) {
+export function Match({ room, me, offset, ping, menu, blocked, controls }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const current = useRef({ room, offset })
   current.current = { room, offset }
@@ -99,6 +110,7 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
   const sampled = useRef(hud)
   const [goPosition, showGo] = useState<string>()
   const [predictedAmmo, setAmmo] = useState<number>()
+  const [fps, setFps] = useState<number>()
   const previousPhase = useRef(phase)
   const teams = mode === 'teams',
     beast = mode === 'beast'
@@ -131,6 +143,12 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
     const buffers = [renderBuffer(), renderBuffer()]
     let next = 0
     let lastAmmo: number | undefined
+    const rate = new FrameRate()
+    const resetRate = () => {
+      rate.reset()
+      setFps(undefined)
+    }
+    document.addEventListener('visibilitychange', resetRate)
     const draw = (t: number) => {
       const now = performance.now()
       const view = interpolate(now, buffers[next])
@@ -150,6 +168,8 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
           frames.focusTick,
           frame === view ? undefined : prediction.fireTime,
         )
+        const sample = rate.sample(t)
+        if (sample !== undefined) setFps(sample)
         next = 1 - next
       }
       raf = requestAnimationFrame(draw)
@@ -169,6 +189,7 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
       }
     }, 65)
     return () => {
+      document.removeEventListener('visibilitychange', resetRate)
       resize.disconnect()
       cancelAnimationFrame(raf)
       clearInterval(timer)
@@ -229,6 +250,16 @@ export function Match({ room, me, offset, menu, blocked, controls }: Props) {
           )}
         </div>
         <div className="clock">
+          <div className="matchStats" role="group" aria-label="Your performance">
+            <span title="Frames per second">
+              <Monitor aria-hidden="true" />
+              <b>{fps ?? '—'}</b> FPS
+            </span>
+            <span title="Ping to the game server">
+              <Signal aria-hidden="true" />
+              <b>{ping ?? '—'}</b> ms
+            </span>
+          </div>
           <Timer />
           {format(clock)}
           <button onClick={menu} className="icon" title="Match menu (Esc)" aria-label="Match menu">

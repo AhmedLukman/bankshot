@@ -12,7 +12,7 @@ type State = {
   connected: boolean
   busy: boolean
   note: string
-  ping: number
+  ping?: number
   offset: number
 }
 const key = 'bankshot.session'
@@ -31,7 +31,6 @@ let state: State = {
   connected: false,
   busy: false,
   note: '',
-  ping: 0,
   offset: 0,
 }
 const listeners = new Set<() => void>()
@@ -115,7 +114,7 @@ socket.on('disconnect', () => {
   // Socket.IO flushes buffered packets before the next connect event. Commands
   // from the previous seat must never run before resume on the new connection.
   socket.sendBuffer.length = 0
-  set({ connected: false, busy: false })
+  set({ connected: false, busy: false, ping: undefined })
 })
 socket.on('removed', (reason) => {
   sessionChanged()
@@ -132,7 +131,7 @@ socket.on('room', (room) => {
     prediction.reset()
   }
   if (room.phase === 'playing' && state.room?.phase === 'countdown' && frames.latest) {
-    prediction.receive(frames.latest, state.session.id, room, performance.now(), state.ping)
+    prediction.receive(frames.latest, state.session.id, room, performance.now(), state.ping ?? 0)
   }
   if (room.phase === 'finished' || room.phase === 'roundEnd') prediction.reset()
   set({ room })
@@ -149,7 +148,7 @@ socket.on('frame', (frame) => {
   frames.previous = frames.latest && frames.latest.tick < frame.tick ? frames.latest : undefined
   frames.latest = frame
   frames.time = performance.now()
-  prediction.receive(frame, state.session.id, state.room, frames.time, state.ping)
+  prediction.receive(frame, state.session.id, state.room, frames.time, state.ping ?? 0)
   if (!document.hidden) playFrame(frames.previous, frame, state.session.id)
 })
 

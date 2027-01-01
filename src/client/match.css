@@ -25,6 +25,10 @@
   justify-content: space-between;
 }
 .matchTop {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  column-gap: 0.85rem;
+  container-type: inline-size;
   height: 4rem;
   margin-bottom: 0.48rem;
 }
@@ -66,7 +70,38 @@
 .clock {
   justify-content: flex-end;
   gap: 0.55rem;
-  min-width: 11.5rem;
+}
+.matchStats {
+  display: grid;
+  gap: 0.25em;
+  margin-right: 0.5rem;
+  padding: 0.38em 0.65em;
+  background: #0d1936aa;
+  border-radius: 0.65rem;
+  color: #c7daf2;
+  font: 850 max(11px, 0.82rem) / 1 'Nunito Variable', sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-transform: none;
+}
+.matchStats span {
+  display: grid;
+  grid-template-columns: 1.1em 2.6em 1.9em;
+  align-items: center;
+  gap: 0.28em;
+}
+.matchStats svg {
+  width: 1.1em;
+  height: 1.1em;
+  stroke-width: 2.75;
+  color: #70dcff;
+}
+.matchStats span + span svg {
+  color: #77f886;
+}
+.matchStats b {
+  text-align: right;
+  font-weight: 950;
+  color: white;
 }
 .clock .icon {
   color: var(--ink);
@@ -317,19 +352,51 @@
 .touchControls {
   display: none;
 }
+@media (aspect-ratio > 1/1) {
+  @container (width < 62rem) {
+    .matchLogo {
+      width: 8rem;
+    }
+    .objective {
+      font-size: 1.2rem;
+      gap: 0.5rem;
+    }
+    .objective > span {
+      font-size: 0.92rem;
+      padding-inline: 0.5rem;
+    }
+    .clock .icon {
+      margin-left: 0.15rem;
+    }
+  }
+  @container (width < 52rem) {
+    .matchLogo {
+      display: none;
+    }
+    .objective {
+      grid-column: 1 / 3;
+    }
+  }
+}
+@media (orientation: landscape) and (max-height: 440px) {
+  .matchStats {
+    font-size: 10px;
+    gap: 0.1em;
+    padding: 0.15em 0.5em;
+  }
+}
 @media (max-aspect-ratio: 1/1) {
   .match {
     width: 96vw;
   }
   .matchTop {
+    display: flex;
     height: auto;
     flex-wrap: wrap;
     gap: 0.5rem;
   }
-  .matchLogo,
-  .clock {
+  .matchLogo {
     width: 9rem;
-    min-width: auto;
   }
   .objective {
     order: 3;
@@ -403,10 +470,8 @@
     --control-size: min(4.5rem, 18dvh);
     max-width: calc(92vw - 4 * var(--control-size));
   }
-  .matchLogo,
-  .clock {
+  .matchLogo {
     width: 9rem;
-    min-width: auto;
   }
   .touchControls {
     position: absolute;
