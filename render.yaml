@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: bankshot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/local-address
+    # An automatic restart would disconnect all in-memory rooms mid-match.
+    autoDeployTrigger: "off"
